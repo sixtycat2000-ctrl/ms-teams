@@ -11,6 +11,7 @@ from html import escape, unescape
 from html.parser import HTMLParser
 
 from .config import AMS_ROOT, STATE
+from .timefmt import normalize, parse_instant
 
 _AMS_IMG_RE = re.compile(r"<img\b[^>]*>", re.I)
 _ATTR_RE = re.compile(r"""([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
@@ -741,6 +742,20 @@ def _format_brief(payload):
     return "\n".join(lines)
 
 
+def _meeting_time_label(meeting: dict) -> str:
+    """Compact local range; all-day events show their dates."""
+    start, end = meeting.get("start"), meeting.get("end")
+    if meeting.get("is_all_day"):
+        return f"all-day {start}" if start == end else f"all-day {start} -> {end}"
+    first, last = parse_instant(start), parse_instant(end)
+    if first is None or last is None:
+        return f"{start} -> {end}"
+    clock = "%H:%M:%S" if first.second or last.second else "%H:%M"
+    first_day, last_day = first.date().isoformat(), last.date().isoformat()
+    tail = f"{last_day} {last:{clock}}" if first_day != last_day else f"{last:{clock}}"
+    return f"{first_day} {first:{clock}} -> {tail} {start[-6:]}"
+
+
 def format_text_output(payload) -> str:
     if not isinstance(payload, dict):
         return str(payload)
@@ -805,7 +820,7 @@ def format_text_output(payload) -> str:
             lines.append("  (none)")
         for m in meetings:
             lines.append(
-                f"  [{m.get('startTime')} -> {m.get('endTime')}] {m.get('subject')} ({m.get('organizerName') or ''})"
+                f"  [{_meeting_time_label(m)}] {m.get('subject')} ({m.get('organizerName') or ''})"
                 + (f" | chat={m['chat']}" if m.get("chat") else "")
             )
         if payload.get("errors"):
@@ -898,7 +913,7 @@ def format_text_output(payload) -> str:
     if "meetings" in payload:
         meetings = payload.get("meetings") or []
         return "\n".join(
-            f"[{m.get('startTime')} -> {m.get('endTime')}] {m.get('subject')} ({m.get('organizerName') or ''})"
+            f"[{_meeting_time_label(m)}] {m.get('subject')} ({m.get('organizerName') or ''})"
             + (f" | chat={m['chat']}" if m.get("chat") else "")
             for m in meetings
         ) or "(no meetings)"
@@ -941,6 +956,7 @@ def format_text_output(payload) -> str:
 
 
 def emit(payload, code: int = 0) -> None:
+    payload = normalize(payload)
     if STATE.output_mode == "pretty":
         json.dump(payload, sys.stdout, ensure_ascii=False, indent=2, default=str)
         sys.stdout.write("\n")

@@ -8,6 +8,7 @@ import time
 import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from html import escape, unescape
 
 from .auth import (
@@ -31,6 +32,7 @@ from .config import (
 )
 from .formatting import extract_ams_images, html_to_readable_text, strip_html
 from .http import parse_json, request_json
+from .timefmt import local_iso, parse_instant
 
 
 class Session:
@@ -762,12 +764,30 @@ def fetch_calendar_meetings(session: Session, start_time, end_time, limit: int =
         "$orderby": "startTime asc",
     })
     data = session.get(f"{middle_tier(session)}/v2.1/me/calendars/calendarView?{query}", which="mt")
-    fields = (
-        "objectId", "subject", "startTime", "endTime", "eventTimeZone", "organizerName",
-        "isOnlineMeeting", "isCancelled", "location", "joinOnlineMeetingUrl", "skypeTeamsMeetingUrl",
-    )
-    meetings = [
-        {**{field: item.get(field) for field in fields}, "chat": meeting_chat(item)}
-        for item in data.get("value") or []
-    ]
+    meetings = [calendar_meeting(item) for item in data.get("value") or []]
     return meetings, data.get("count")
+
+
+CALENDAR_FIELDS = (
+    "objectId", "organizerName", "isOnlineMeeting", "isCancelled", "location",
+    "joinOnlineMeetingUrl", "skypeTeamsMeetingUrl",
+)
+
+
+def calendar_meeting(item: dict) -> dict:
+    """calendarView item as printed: local start/end, dates for all-day events."""
+    meeting = {"subject": item.get("subject")}
+    start, end = parse_instant(item.get("startTime")), parse_instant(item.get("endTime"))
+    all_day = item.get("isAllDayEvent") is True
+    if start is None or end is None:
+        meeting["start"], meeting["end"] = item.get("startTime"), item.get("endTime")
+    elif all_day:
+        # All-day events are floating dates stored at UTC midnight, and their end is exclusive.
+        meeting["start"] = start.date().isoformat()
+        meeting["end"] = max(end - timedelta(days=1), start).date().isoformat()
+    else:
+        meeting["start"], meeting["end"] = local_iso(start), local_iso(end)
+    meeting["is_all_day"] = all_day
+    meeting.update({field: item.get(field) for field in CALENDAR_FIELDS})
+    meeting["chat"] = meeting_chat(item)
+    return meeting

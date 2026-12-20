@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import timezone
 
-from . import agent_read, config
+from . import agent_read, config, timefmt
 from .brief_filters import build_filters
 
 FIELDS = {
@@ -254,12 +254,9 @@ def query(con, args, meta, now):
     rows = con.execute(sql, (*params, args.limit + 1, args.offset)).fetchall()
     preview = [dict(r) for r in rows[: args.limit]]
     if "at" in fields:
+        # Final form before --budget measures the payload.
         for row in preview:
-            row["at"] = (
-                datetime.fromtimestamp(row["at"] / 1000, timezone.utc)
-                .astimezone()
-                .isoformat()
-            )
+            row["at"] = timefmt.local_iso(row["at"])
     return _fit(
         {
             **meta,

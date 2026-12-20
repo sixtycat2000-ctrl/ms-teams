@@ -635,18 +635,18 @@ def cmd_calendar(args) -> None:
         start_time = local_now.astimezone(timezone.utc)
         end_time = start_time + timedelta(days=int(args.days))
     else:
-        now = datetime.now(timezone.utc)
-        start = args.start or now.date().isoformat()
-        end = args.end or (now + timedelta(days=7)).date().isoformat()
+        start = args.start or local_now.date().isoformat()
+        end = args.end or (local_now + timedelta(days=7)).date().isoformat()
         try:
             start_time = datetime.fromisoformat(start.replace("Z", "+00:00"))
             end_time = datetime.fromisoformat(end.replace("Z", "+00:00"))
         except ValueError as exc:
             raise CliError({"error": "date", "message": "Use ISO dates or times, for example 2026-11-24."}) from exc
+        # Naive values are local wall time, as for --since on messages.
         if start_time.tzinfo is None:
-            start_time = start_time.replace(tzinfo=timezone.utc)
+            start_time = start_time.replace(tzinfo=local_now.tzinfo)
         if end_time.tzinfo is None:
-            end_time = end_time.replace(tzinfo=timezone.utc)
+            end_time = end_time.replace(tzinfo=local_now.tzinfo)
     if start_time >= end_time:
         raise CliError({"error": "date", "message": "--end must be after --start."})
     meetings, count = fetch_calendar_meetings(session, start_time, end_time, limit=args.limit, offset=args.offset)

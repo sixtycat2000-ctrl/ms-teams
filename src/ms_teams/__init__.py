@@ -5,6 +5,7 @@ Clean modular package structure:
   http        - Bounded GET retry and JSON / AMS / SharePoint HTTP transport
   auth        - Cookie store discovery, Keychain decryption, AES-GCM cache, headless & browser refresh
   formatting  - Teams HTML <-> Markdown, @mentions, image sizing, CLI text/JSON rendering
+  timefmt     - Output time standard: every printed instant is machine-local ISO 8601
   session     - Teams chat/directory/calendar domain session & resolution helpers
   files       - AMS image & SharePoint/OneDrive attachment upload/download
   commands    - Live Teams subcommand handlers
@@ -14,4 +15,4 @@ Clean modular package structure:
   cli         - Self-explanatory argparse wiring & entry point
 """
 
-__version__ = "1.9.1"
+__version__ = "1.10.0"

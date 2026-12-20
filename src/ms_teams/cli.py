@@ -263,8 +263,8 @@ def _register_teams_commands(sub, common) -> None:
 
     calendar = sub.add_parser("calendar", parents=[common], help="List upcoming Teams calendar events")
     calendar.add_argument("--account", default="", help="Signed-in account name or email")
-    calendar.add_argument("--start", help="Start date/time in ISO format (UTC if no timezone is supplied)")
-    calendar.add_argument("--end", help="End date/time in ISO format (UTC if no timezone is supplied)")
+    calendar.add_argument("--start", help="Start date/time in ISO format (local time if no timezone is supplied)")
+    calendar.add_argument("--end", help="End date/time in ISO format, exclusive (local time if no timezone is supplied)")
     cal_quick = calendar.add_mutually_exclusive_group()
     cal_quick.add_argument("--today", action="store_true", help="Show today's events in local timezone")
     cal_quick.add_argument("--tomorrow", action="store_true", help="Show tomorrow's events in local timezone")

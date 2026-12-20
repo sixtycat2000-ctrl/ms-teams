@@ -180,6 +180,10 @@ ms-teams messages --in 项目群 --count files --by person
   history. Use `--day YYYY-MM-DD` or a range such as `--since 2026-01-01
   --until 2026-02-01`. The end is exclusive. Preview and group pages default
   to 10 and 100 rows respectively, with up to 200 per page.
+- Every timestamp in the output is machine-local ISO 8601 with a numeric
+  offset and whole seconds, for example `2026-12-21T16:30:00+08:00`. Fields
+  ending in `_utc` are the only UTC times. Calendar events carry `start`,
+  `end` and `is_all_day`.
 - All five read commands support `--by day|person|chat`. Without `--count`
   groups include message, sent, mention, attachment and chat totals.
   Use `--fields` for individual messages. The JSON budget uses the same

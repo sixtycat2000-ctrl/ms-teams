@@ -158,7 +158,7 @@ def event_page(con, args, cursor):
         params.append(args.contains)
     rows = con.execute(
         f"""SELECT e.seq,e.kind,e.chat_id AS chat,e.message_id AS id,e.mentions_me,
-        e.observed_at AS observed_utc FROM message_events e LEFT JOIN messages m
+        e.observed_at FROM message_events e LEFT JOIN messages m
         ON m.chat_id=e.chat_id AND m.message_id=e.message_id AND m.account_upn=e.account_upn
         WHERE {" AND ".join(where)} ORDER BY e.seq LIMIT ?""",
         (*params, args.limit + 1),
