@@ -778,11 +778,12 @@ def calendar_meeting(item: dict) -> dict:
     """calendarView item as printed: local start/end, dates for all-day events."""
     meeting = {"subject": item.get("subject")}
     start, end = parse_instant(item.get("startTime")), parse_instant(item.get("endTime"))
-    all_day = item.get("isAllDayEvent") is True
+    all_day = str(item.get("isAllDayEvent")).strip().lower() in ("true", "1")
     if start is None or end is None:
         meeting["start"], meeting["end"] = item.get("startTime"), item.get("endTime")
     elif all_day:
-        # All-day events are floating dates stored at UTC midnight, and their end is exclusive.
+        # All-day events are floating dates stored at UTC midnight with an exclusive end (seen live on a +08:00
+        # calendar: 2026-12-21T00:00:00+00:00 -> 2026-12-22T00:00:00+00:00, eventTimeZone 'Utc'), so the UTC date is theirs.
         meeting["start"] = start.date().isoformat()
         meeting["end"] = max(end - timedelta(days=1), start).date().isoformat()
     else:

@@ -19,6 +19,7 @@ from .auth import (
     cookie_health_summary,
     forced_sign_in_url,
     load_accounts,
+    login_cookie_source,
     refresh_headless,
     refresh_via_ego_browser,
     resolve_cookie_source,
@@ -30,6 +31,7 @@ from .config import (
     FEEDS,
     IMAGE_EXTENSIONS,
     OID_RE,
+    STATE,
     CliError,
     chat_svc,
     conversation_route,
@@ -121,41 +123,62 @@ def cmd_refresh(args) -> None:
         emit(result)
     resolve_cookie_source(force_rescan=True)
     accounts = load_accounts(allow_refresh=False)
-    default = accounts[0]
-    result["account"] = default["upn"]
-    result["expires_in_min"] = minutes_left(default["ic3"]["claims"])
-    result.update(sign_in_window(default))
+    # Report the account the refresh renewed when it named one; the default one otherwise.
+    renewed = str(result.get("account") or "").casefold()
+    default = next((a for a in accounts if renewed and a["upn"].casefold() == renewed), accounts[0] if accounts else None)
+    if default:
+        result["account"] = default["upn"]
+        result["expires_in_min"] = minutes_left(default["ic3"]["claims"])
+        result.update(sign_in_window(default))
     result["accounts"] = [account_public(account, is_default=(account is default)) for account in accounts]
     emit(result)
+
+
+def _signed_in_browser_state(upn: str) -> dict:
+    """What the browser now holds for the account that just signed in.
+
+    The refresh alone already proves the sign-in, so a cookie store that is not readable yet, or does not hold
+    this account, only costs these extra fields instead of failing the login.
+    """
+    try:
+        resolve_cookie_source(force_rescan=True)
+        account = next((a for a in load_accounts(allow_refresh=False) if a["upn"].casefold() == upn.casefold()), None)
+    except CliError as exc:
+        return {"expires_in_min": None, "warning": exc.payload.get("error")}
+    if account is None:
+        return {"expires_in_min": None}
+    return {"account": account["upn"], "expires_in_min": minutes_left(account["ic3"]["claims"]), **sign_in_window(account)}
 
 
 def cmd_login(args) -> None:
     # Opening Teams Web is not enough once the sign-in frequency window has lapsed: the page still loads on
     # its unexpired token and never asks for credentials. The authorize endpoint with prompt=login always does.
     app = (args.app or "ego lite").strip()
-    url = (args.url or forced_sign_in_url()).strip()
+    if STATE.cookie_source_mode == "auto" and login_cookie_source(app) != "auto":
+        # Wait on the cookie store the opened page signs in to, not whichever store auto-detection prefers.
+        STATE.cookie_source_mode = login_cookie_source(app)
+        STATE.active_source = None
     timeout = int(getattr(args, "timeout", 180) or 0)
     result = {
         "ok": True, "dry_run": bool(args.dry_run), "operation": "login",
-        "app": app, "url": url, "timeout_sec": timeout,
+        "app": app, "cookie_source": STATE.cookie_source_mode,
+        "url": (args.url or forced_sign_in_url()).strip(), "timeout_sec": timeout,
     }
     if args.dry_run:
         emit(result)
     try:
-        subprocess.run(["open", "-a", app, url], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        subprocess.run(["open", "-a", app, result["url"]], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     except subprocess.CalledProcessError as exc:
         raise CliError({"error": "login_open_failed", "message": (exc.stderr or str(exc)).strip()}) from exc
     if not timeout:
-        emit({**result, "status": "opened", "message": "Finish the sign-in in the browser, then run 'ms-teams refresh'."})
+        emit({**result, "status": "opened", "message": f"Finish the sign-in in {app}, then run 'ms-teams refresh'."})
     try:
-        refreshed = wait_for_sign_in(timeout)
+        refreshed = wait_for_sign_in(timeout, app=app)
     except CliError as exc:
         raise CliError({**result, **exc.payload, "ok": False}, exc.code) from exc
-    resolve_cookie_source(force_rescan=True)
-    default = load_accounts(allow_refresh=False)[0]
     emit({
-        **refreshed, **result, "status": "signed_in", "account": default["upn"],
-        "expires_in_min": minutes_left(default["ic3"]["claims"]), **sign_in_window(default),
+        **refreshed, **result, "status": "signed_in",
+        **_signed_in_browser_state(str(refreshed.get("account") or "")),
     })
 
 
@@ -635,31 +658,41 @@ def cmd_channels(args) -> None:
     emit({"account": session.account["upn"], "team": args.team, "channels": channels})
 
 
+def _local_wall_time(value: datetime) -> datetime:
+    """A naive wall-clock time on this machine as an instant, with the offset that date really has.
+
+    The offset is read for the date itself, so a window stays on its calendar days across a DST change,
+    where reusing today's offset would move it by an hour.
+    """
+    stamp = time.mktime(value.timetuple()) + value.microsecond / 1_000_000
+    return datetime.fromtimestamp(stamp).astimezone()
+
+
+def _local_midnight(day) -> datetime:
+    return _local_wall_time(datetime(day.year, day.month, day.day))
+
+
 def cmd_calendar(args) -> None:
     session = current_session(load_accounts(), args.account)
-    local_now = datetime.now().astimezone()
+    local_today = datetime.now().astimezone().date()
     if getattr(args, "today", False):
-        start_time = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
-        end_time = start_time + timedelta(days=1)
+        start_time, end_time = _local_midnight(local_today), _local_midnight(local_today + timedelta(days=1))
     elif getattr(args, "tomorrow", False):
-        start_time = (local_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc)
-        end_time = start_time + timedelta(days=1)
+        start_time, end_time = _local_midnight(local_today + timedelta(days=1)), _local_midnight(local_today + timedelta(days=2))
     elif getattr(args, "days", None):
-        start_time = local_now.astimezone(timezone.utc)
+        start_time = datetime.now(timezone.utc)
         end_time = start_time + timedelta(days=int(args.days))
     else:
-        start = args.start or local_now.date().isoformat()
-        end = args.end or (local_now + timedelta(days=7)).date().isoformat()
+        start = args.start or local_today.isoformat()
+        end = args.end or (local_today + timedelta(days=7)).isoformat()
         try:
             start_time = datetime.fromisoformat(start.replace("Z", "+00:00"))
             end_time = datetime.fromisoformat(end.replace("Z", "+00:00"))
         except ValueError as exc:
             raise CliError({"error": "date", "message": "Use ISO dates or times, for example 2026-11-24."}) from exc
         # Naive values are local wall time, as for --since on messages.
-        if start_time.tzinfo is None:
-            start_time = start_time.replace(tzinfo=local_now.tzinfo)
-        if end_time.tzinfo is None:
-            end_time = end_time.replace(tzinfo=local_now.tzinfo)
+        start_time = start_time if start_time.tzinfo else _local_wall_time(start_time)
+        end_time = end_time if end_time.tzinfo else _local_wall_time(end_time)
     if start_time >= end_time:
         raise CliError({"error": "date", "message": "--end must be after --start."})
     meetings, count = fetch_calendar_meetings(session, start_time, end_time, limit=args.limit, offset=args.offset)

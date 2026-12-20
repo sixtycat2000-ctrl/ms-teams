@@ -2,7 +2,7 @@
 name: ms-teams
 description: Read, search and manage Microsoft Teams chats, mentions, attachments and meetings via the local ms-teams CLI. Use for Teams messages and /ms-teams.
 metadata:
-  version: "1.11.0"
+  version: "1.11.1"
   bootstrap: "true"
 ---
 

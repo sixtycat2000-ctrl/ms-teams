@@ -114,6 +114,39 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(start.isoformat(), "2026-12-21T09:00:00+08:00")
         self.assertEqual(end.isoformat(), "2026-12-21T10:00:00+00:00")
 
+    @staticmethod
+    def frozen_at(moment: datetime):
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment.astimezone(tz) if tz else moment.astimezone().replace(tzinfo=None)
+
+        return Frozen
+
+    def test_windows_stay_on_their_calendar_day_across_dst(self):
+        pin_tz(self, "America/New_York")
+        # 07:00 in New York on the morning the clocks spring forward: midnight a day later is EDT, not EST.
+        with patch.object(commands, "datetime", self.frozen_at(datetime(2026, 3, 8, 12, 0, tzinfo=timezone.utc))):
+            (tomorrow, day_after), _ = self.calendar("--tomorrow")
+            (start, end), _ = self.calendar("--start", "2026-03-09T09:00", "--end", "2026-12-09T10:00")
+        self.assertEqual((tomorrow.isoformat(), day_after.isoformat()), ("2026-03-09T00:00:00-04:00", "2026-03-10T00:00:00-04:00"))
+        # A naive time takes the offset of its own date, here EST in December.
+        self.assertEqual((start.isoformat(), end.isoformat()), ("2026-03-09T09:00:00-04:00", "2026-12-09T10:00:00-05:00"))
+        # The morning after falling back: midnight of that day was still EDT.
+        with patch.object(commands, "datetime", self.frozen_at(datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc))):
+            (today, _), _ = self.calendar("--today")
+        self.assertEqual(today.isoformat(), "2026-11-01T00:00:00-04:00")
+
+    def test_all_day_flag_accepts_the_usual_truthy_spellings(self):
+        for flag in (True, "true", "True", 1):
+            with self.subTest(flag=flag):
+                meeting = session.calendar_meeting(self.all_day(isAllDayEvent=flag))
+                self.assertEqual((meeting["is_all_day"], meeting["start"], meeting["end"]), (True, "2026-12-21", "2026-12-21"))
+        self.assertFalse(session.calendar_meeting(self.all_day(isAllDayEvent="false"))["is_all_day"])
+
+    def test_a_meeting_without_times_says_so(self):
+        self.assertEqual(formatting.format_text_output({"meetings": [{"subject": "TBD", "start": None, "end": ""}]}).splitlines(), ["[no time] TBD ()"])
+
     def test_json_output_follows_the_standard(self):
         out = json.loads(self.emitted({
             "account": "me", "start": "2026-12-20T16:00:00+00:00", "end": "2026-12-21T16:00:00+00:00",

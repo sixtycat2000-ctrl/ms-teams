@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import http.client
 import json
@@ -43,10 +44,24 @@ from .http import urlopen_with_retry
 from .timefmt import local_iso
 
 # Conditional-access sign-in frequency: this many days after an interactive sign-in, Entra ID stops
-# issuing tokens for the session (AADSTS70044) until the user signs in again.
+# issuing tokens for the session (AADSTS70044) until the user signs in again. Entra states the length
+# nowhere in what the CLI receives, so this is the tenant's policy as observed; a refused refresh is
+# the authority whenever it disagrees with the countdown.
 SIGN_IN_WINDOW_DAYS = 7
 SIGN_IN_FREQUENCY_AADSTS = "AADSTS70044"
 TEAMS_SCOPES = "https://ic3.teams.office.com/.default offline_access openid profile"
+# Errors that can clear while the user is still completing the sign-in page, so the wait keeps polling through them.
+SIGN_IN_WAIT_ERRORS = frozenset({"interactive_login_required", "no_teams", "network", "refresh_failed"})
+# Browser app named by 'login --app' -> the cookie store its sign-in page writes to.
+LOGIN_APP_SOURCE = {
+    "ego lite": "ego-lite",
+    "microsoft teams": "teams-desktop",
+    "teams": "teams-desktop",
+    "google chrome": "chrome",
+    "chrome": "chrome",
+    "microsoft edge": "edge",
+    "edge": "edge",
+}
 
 
 def jwt_claims(token: str) -> dict:
@@ -225,7 +240,18 @@ def read_cookie_rows(query: str, params=()) -> list[tuple[tuple, str]]:
     if not os.path.isfile(db_path):
         raise CliError({"error": "no_teams", "message": f"Teams cookie store was not found: {db_path}"})
     with tempfile.TemporaryDirectory(prefix="teams-cookies-") as tmp_dir:
-        copied = _copy_sqlite_db(db_path, tmp_dir)
+        try:
+            copied = _copy_sqlite_db(db_path, tmp_dir)
+        except OSError as exc:
+            # macOS refuses other apps' browser profiles without Full Disk Access; say so instead of a traceback.
+            raise CliError({
+                "error": "cookie_store_unreadable",
+                "source": _src_name,
+                "message": (
+                    f"Cannot read the '{_src_name}' cookie store ({exc.strerror or exc}). Grant Full Disk Access to the "
+                    "app that runs this CLI, or read another store with --source."
+                ),
+            }) from exc
         db = sqlite3.connect(f"file:{copied}?mode=ro", uri=True)
         try:
             db_version = 24
@@ -303,6 +329,16 @@ def save_token_cache(accounts_map: dict) -> None:
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+def store_cached_account(key: str, entry: dict) -> None:
+    """Put one account into the token cache without dropping what another process stored meanwhile."""
+    os.makedirs(os.path.dirname(TOKEN_CACHE_PATH), mode=0o700, exist_ok=True)
+    with open(f"{TOKEN_CACHE_PATH}.lock", "a", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        cached = load_token_cache()
+        cached[key] = entry
+        save_token_cache(cached)
 
 
 # --- Headless OAuth2 PKCE & ego-browser silent refresh ---
@@ -411,9 +447,14 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _aad_reason(description: str) -> tuple[str, str]:
-    """(AADSTS code, first sentence) of an Entra ID error_description."""
-    match = re.search(r"(AADSTS\d+)(?::\s*(.+?))?(?:\.(?:\s|$)|$)", description or "")
-    return (match.group(1), (match.group(2) or "").strip()) if match else ("", "")
+    """(AADSTS code, first sentence) of an Entra ID error_description, wherever the code sits in the text."""
+    flat = re.sub(r"\s+", " ", description or "").strip()
+    code = re.search(r"AADSTS\d+", flat)
+    if not code:
+        return "", ""
+    body = flat[code.end():].lstrip(" :") if code.start() == 0 else flat
+    sentence = re.split(r"\.\s+(?=[A-Z0-9(\"'])", body, maxsplit=1)[0].strip()
+    return code.group(0), sentence.rstrip(".").strip()[:300]
 
 
 def interactive_login_payload(aad_error: str, description: str = "", **extra) -> dict:
@@ -597,10 +638,10 @@ def refresh_headless(account_hint: str = "", timeout_sec: int = 20, dry_run: boo
 
     ic3_tok, mt_tok, csa_tok = headless_oauth_exchange(sso_cookie_hdr, tid, client_id, upn=upn_hint, timeout_sec=timeout_sec)
     ic3_claims = jwt_claims(ic3_tok)
+    mt_claims = jwt_claims(mt_tok) if mt_tok else {}
     upn = ic3_claims.get("upn") or ic3_claims.get("preferred_username") or ic3_claims.get("unique_name") or upn_hint
     me = str(ic3_claims.get("oid") or known_me or "").lower()
-    cached = load_token_cache()
-    cached[upn.casefold()] = {
+    store_cached_account(upn.casefold(), {
         "upn": upn,
         "me": me,
         "region": region,
@@ -608,21 +649,29 @@ def refresh_headless(account_hint: str = "", timeout_sec: int = 20, dry_run: boo
         "mt": mt_tok,
         "csa": csa_tok,
         "cached_at": int(time.time()),
-    }
-    save_token_cache(cached)
+    })
     return {
         **plan,
         "status": "refreshed",
         "account": upn,
         "chat_expires_in_min": minutes_left(ic3_claims),
-        "profile_expires_in_min": minutes_left(jwt_claims(mt_tok)) if mt_tok else None,
+        "profile_expires_in_min": minutes_left(mt_claims) if mt_tok else None,
         "csa_expires_in_min": minutes_left(jwt_claims(csa_tok)) if csa_tok else None,
+        **sign_in_window({"auth_time": _auth_time({"claims": ic3_claims}, {"claims": mt_claims})}),
     }
+
+
+def _known_accounts() -> list[dict]:
+    """Accounts held in the cookie store; empty when none can be read yet, since a first sign-in needs no hints."""
+    try:
+        return load_accounts_once(include_cache=False)
+    except (CliError, OSError):
+        return []
 
 
 def oauth_target(account_hint: str = "") -> tuple[str, str, str, str, str]:
     """(tenant, client id, upn hint, region, oid) for a token request, from a known account or the Teams Web defaults."""
-    existing = load_accounts_once(include_cache=False)
+    existing = _known_accounts()
     target = None
     if existing:
         if account_hint:
@@ -640,31 +689,39 @@ def oauth_target(account_hint: str = "") -> tuple[str, str, str, str, str]:
     )
 
 
+def login_cookie_source(app: str) -> str:
+    """Cookie store the sign-in page of this browser app writes to; "auto" for an app that is not a known store."""
+    return LOGIN_APP_SOURCE.get((app or "").strip().casefold(), "auto")
+
+
 def forced_sign_in_url() -> str:
     """Sign-in page that asks for credentials even while Teams Web still holds a valid token."""
     tid, client_id, upn, _region, _me = oauth_target()
     return authorize_url(tid, client_id, "https://teams.cloud.microsoft/", prompt="login", upn=upn, challenge=_pkce_pair()[1])
 
 
-def wait_for_sign_in(timeout_sec: int = 180, interval_sec: int = 10) -> dict:
+def wait_for_sign_in(timeout_sec: int = 180, interval_sec: int = 10, app: str = "ego lite") -> dict:
     """Poll the silent refresh until it accepts the sign-in just completed in the browser."""
     deadline = time.monotonic() + timeout_sec
     last: dict = {}
-    while True:
+    left = timeout_sec
+    while left > 0:
+        # Each request gets at most the time still available, so one attempt cannot run far past the deadline.
         try:
-            return refresh_headless(timeout_sec=20)
+            return refresh_headless(timeout_sec=int(max(1, min(20, left))))
         except CliError as exc:
-            if exc.payload.get("error") != "interactive_login_required":
+            if exc.payload.get("error") not in SIGN_IN_WAIT_ERRORS:
                 raise
-            last = {key: exc.payload[key] for key in ("aadsts", "reason", "aad_error") if key in exc.payload}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise CliError({
-                **last,
-                "error": "login_timeout",
-                "message": f"Sign-in was not completed within {timeout_sec}s. Finish it in ego lite, then run 'ms-teams refresh'.",
-            })
-        time.sleep(min(interval_sec, remaining))
+            last = {key: exc.payload[key] for key in ("aadsts", "reason", "aad_error", "detail") if key in exc.payload}
+            last["last_error"] = exc.payload.get("error")
+        left = deadline - time.monotonic()
+        if left > 0:
+            time.sleep(min(interval_sec, left))
+    raise CliError({
+        **last,
+        "error": "login_timeout",
+        "message": f"Sign-in was not completed within {timeout_sec}s. Finish it in {app}, then run 'ms-teams refresh'.",
+    })
 
 
 def ensure_csa_token(account: dict) -> str:
@@ -714,12 +771,17 @@ def account_oid(row: dict) -> str:
 
 
 def _auth_time(*rows) -> int:
-    """Latest interactive sign-in claimed by any of these token rows; 0 when none says."""
+    """Latest interactive sign-in claimed by any of these token rows, in epoch seconds; 0 when none says."""
     latest = 0
     for row in rows:
         value = str((row or {}).get("claims", {}).get("auth_time") or "").strip()
-        if value.isdigit():
-            latest = max(latest, int(value))
+        if not value.isdigit():
+            continue
+        seconds = int(value)
+        if seconds >= 10**12:  # a NumericDate written in milliseconds
+            seconds //= 1000
+        if 10**8 < seconds < 10**11:  # 1973..5138; anything else cannot be turned into a date
+            latest = max(latest, seconds)
     return latest
 
 
@@ -755,7 +817,7 @@ def sign_in_window(account: dict, now: float | None = None) -> dict:
     moment = time.time() if now is None else now
     return {
         "auth_time_utc": datetime.fromtimestamp(auth_time, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "sign_in_window_days_left": round((expires - moment) / 86400, 1),
+        "sign_in_window_days_left": round((expires - moment) / 86400, 1) + 0.0,  # + 0.0 turns a -0.0 into 0.0
         "sign_in_window_expires_at": local_iso(expires),
     }
 

@@ -263,8 +263,8 @@ def _register_teams_commands(sub, common) -> None:
 
     calendar = sub.add_parser("calendar", parents=[common], help="List upcoming Teams calendar events")
     calendar.add_argument("--account", default="", help="Signed-in account name or email")
-    calendar.add_argument("--start", help="Start date/time in ISO format (local time if no timezone is supplied)")
-    calendar.add_argument("--end", help="End date/time in ISO format, exclusive (local time if no timezone is supplied)")
+    calendar.add_argument("--start", help="Start of the window, ISO date/time (local time if no timezone is supplied)")
+    calendar.add_argument("--end", help="End of the window, ISO date/time (local time if no timezone is supplied). Both edges are inclusive: a meeting that starts at --end or ends at --start is listed")
     cal_quick = calendar.add_mutually_exclusive_group()
     cal_quick.add_argument("--today", action="store_true", help="Show today's events in local timezone")
     cal_quick.add_argument("--tomorrow", action="store_true", help="Show tomorrow's events in local timezone")
@@ -362,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     ref.set_defaults(func=commands.cmd_refresh)
 
     login = sub.add_parser("login", parents=[common], help="Open a forced Entra ID sign-in in ego lite and wait until tokens refresh again")
-    login.add_argument("--app", default="ego lite", help="Browser app to open (default: ego lite)")
+    login.add_argument("--app", default="ego lite", help="Browser app to open; its own cookie store is the one login waits on (default: ego lite)")
     login.add_argument("--url", default="", help="Page to open (default: a forced Entra ID sign-in for Teams Web)")
     login.add_argument("--timeout", type=nonnegative, default=180, help="Seconds to wait for the sign-in and verify it; 0 only opens the page (default: 180)")
     login.add_argument("--dry-run", action="store_true", help="Preview without opening the browser")

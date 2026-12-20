@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from time_standard import LOCAL, pin_tz, violations
+from time_standard import LOCAL, output_violations, pin_tz, text_violations, violations
 
 from ms_teams import auth, cli, config, formatting, session, sink, timefmt
 
@@ -140,6 +140,9 @@ class TimefmtTest(unittest.TestCase):
             "$.startTime": {"startTime": "2026-12-21T08:30:00+00:00"},
             "$.rows[0][2]": {"columns": ["id", "x", "sent_at"], "rows": [["1", 0, "2026-12-21T08:30:00Z"]]},
             "$.cutoff_utc": {"cutoff_utc": "2026-12-21 00:00:00"},
+            "$.as_of_utc": {"as_of_utc": int(STAMP.timestamp())},
+            "$.seen_at": {"seen_at": "2026-12-21"},
+            "$.last_seen": {"last_seen": "2026-12-21T08:30:00+00:00"},
         }
         for path, payload in cases.items():
             with self.subTest(path=path):
@@ -147,9 +150,21 @@ class TimefmtTest(unittest.TestCase):
                 self.assertTrue(found, path)
                 self.assertTrue(all(problem.startswith(path + ":") for problem in found))
         self.assertEqual(
-            violations({"sent_at": LOCAL_STAMP, "day_utc": "2026-12-21", "since": "7d", "end_epoch": int(STAMP.timestamp())}),
+            violations({
+                "sent_at": LOCAL_STAMP, "day_utc": "2026-12-21", "since": "7d", "end_epoch": int(STAMP.timestamp()),
+                "start": "2026-12-21", "end": "2026-12-22", "day": "2026-12-21", "offset": 0, "last_message_id": "1797783946851",
+            }),
             [],
         )
+
+    def test_the_check_reads_text_output_too(self):
+        clean = "Last run #443 at 2026-12-21T00:55:33+08:00\n  [2026-12-21 16:30 -> 18:00 +08:00] Townhall\n  [all-day 2026-12-21 -> 2027-01-03] Leave\n"
+        self.assertEqual(text_violations(clean), [])
+        self.assertEqual(len(text_violations("Last run at 2026-12-20T16:55:33Z\n")), 1)
+        self.assertEqual(len(text_violations("Last run at 2026-12-21 00:55:33\n")), 1)
+        self.assertEqual(len(text_violations("Last run at 2026-12-21T00:55:33.242+08:00\n")), 1)
+        self.assertEqual(output_violations(json.dumps({"since": "7d", "last_at": LOCAL_STAMP})), [])
+        self.assertEqual(len(output_violations(json.dumps({"since": "2026-12-21T00:00:00Z"}))), 1)
 
 
 class TimeStandardTest(unittest.TestCase):
@@ -166,9 +181,11 @@ class TimeStandardTest(unittest.TestCase):
             "INSERT INTO chats(chat_id,title) VALUES (?,?)", [("c", "项目群"), ("d", "采购")]
         )
         poll = datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.con.execute(
+        # One run an hour back: cadence only looks at polls before the current 15-minute slot.
+        earlier = (datetime.now(UTC) - timedelta(hours=1)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.con.executemany(
             "INSERT INTO sync_runs(started_at,finished_at,mode,status) VALUES (?,?,'scheduled','ok')",
-            (poll, poll),
+            [(poll, poll), (earlier, earlier)],
         )
         base = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
         self.con.executemany(
@@ -221,10 +238,28 @@ class TimeStandardTest(unittest.TestCase):
             formatting.emit(payload)
         return json.loads(out.getvalue())
 
+    def text(self, *args):
+        out = io.StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(out),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            cli.main([*args, "--output", "text"])
+        self.assertEqual(caught.exception.code, 0, out.getvalue())
+        return out.getvalue()
+
     def test_every_offline_command_follows_the_standard(self):
         for command in CONFORMANCE_COMMANDS:
             with self.subTest(command=" ".join(command)):
                 self.assertEqual(violations(self.invoke(*command)), [])
+
+    def test_every_offline_command_follows_the_standard_in_text_mode(self):
+        for command in CONFORMANCE_COMMANDS:
+            if "--compact" in command:
+                continue  # compact reads are JSON-only by design
+            with self.subTest(command=" ".join(command)):
+                self.assertEqual(output_violations(self.text(*command)), [])
 
     def test_commands_with_legacy_shapes_actually_convert(self):
         def is_local(value):
@@ -249,6 +284,8 @@ class TimeStandardTest(unittest.TestCase):
         self.assertTrue(all(is_local(row[at]) for row in compact["rows"]))
         detail = self.invoke("messages", "--limit", "5", "--fields", "at,title,sender")
         self.assertTrue(all(isinstance(row["at"], str) and is_local(row["at"]) for row in detail["rows"]))
+        observed = self.invoke("sink", "cadence", "--days", "7")["observed"]
+        self.assertEqual((is_local(observed["first_poll"]), is_local(observed["last_poll"])), (True, True))
 
     def test_live_message_shape_follows_the_standard(self):
         message = session.public_message({

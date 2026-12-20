@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
+import math
+import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -70,6 +74,12 @@ class LoginTest(unittest.TestCase):
         opener = patch.object(commands.subprocess, "run", side_effect=AssertionError("this test would open a real browser"))
         opener.start()
         self.addCleanup(opener.stop)
+        # The cache lock lives next to the cache file, so keep both out of the real state directory.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        cache = patch.object(auth, "TOKEN_CACHE_PATH", os.path.join(temp.name, "token-cache.enc"))
+        cache.start()
+        self.addCleanup(cache.stop)
 
     def test_forced_sign_in_url_asks_for_credentials(self):
         with patch.object(auth, "load_accounts_once", return_value=[]):
@@ -154,12 +164,14 @@ class LoginTest(unittest.TestCase):
             patch.object(auth, "load_token_cache", return_value={}),
             patch.object(auth, "save_token_cache", side_effect=save),
             patch.object(auth, "headless_oauth_exchange", return_value=(
-                token(upn="me@x.com", oid=other.upper(), exp=now + 3600), token(exp=now + 3500), token(exp=now + 3700),
+                token(upn="me@x.com", oid=other.upper(), exp=now + 3600, auth_time=now - 60), token(exp=now + 3500), token(exp=now + 3700),
             )) as exchange,
         ):
             result = auth.refresh_headless()
         exchange.assert_called_once_with("ESTSAUTHPERSISTENT=sso", "tid-1", "app-1", upn="me@x.com", timeout_sec=20)
         self.assertEqual((result["status"], result["account"], result["chat_expires_in_min"]), ("refreshed", "me@x.com", 59))
+        self.assertEqual(result["sign_in_window_days_left"], 7.0)  # from the token just minted, before any cookie says so
+        self.assertEqual(violations(result), [])
         self.assertEqual(
             {key: value for key, value in store["me@x.com"].items() if key in ("upn", "me", "region")},
             {"upn": "me@x.com", "me": other, "region": "apac-02"},
@@ -251,17 +263,64 @@ class LoginTest(unittest.TestCase):
             auth.wait_for_sign_in(25)
         payload = caught.exception.payload
         self.assertEqual((payload["error"], payload["aadsts"]), ("login_timeout", "AADSTS70044"))
+        self.assertEqual((payload["last_error"], payload["reason"]), ("interactive_login_required", "sign_in_frequency"))
         self.assertIn("25s", payload["message"])
         self.assertEqual(refresh.call_count, 4)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [10, 10, 5])
+        # Each request only gets the time that is still left.
+        self.assertEqual([call.kwargs["timeout_sec"] for call in refresh.call_args_list], [20, 20, 15, 5])
 
-    def test_wait_for_sign_in_passes_other_errors_through(self):
+    def test_wait_for_sign_in_keeps_polling_through_transient_errors(self):
+        blips = [
+            config.CliError({"error": "network"}),
+            config.CliError({"error": "refresh_failed", "detail": "token_http_500: busy"}),
+            config.CliError({"error": "no_teams", "message": "no cookie store yet"}),
+        ]
         with (
-            patch.object(auth, "refresh_headless", side_effect=config.CliError({"error": "network"})),
+            patch.object(auth, "refresh_headless", side_effect=[*blips, {"status": "refreshed"}]) as refresh,
+            patch.object(auth.time, "sleep") as sleep,
+        ):
+            self.assertEqual(auth.wait_for_sign_in(60)["status"], "refreshed")
+        self.assertEqual((refresh.call_count, sleep.call_count), (4, 3))
+
+        # Out of time: the wait says what the last attempt died of, and where to finish the sign-in.
+        with (
+            patch.object(auth, "refresh_headless", side_effect=blips[2]),
+            patch.object(auth.time, "sleep"),
+            patch.object(auth.time, "monotonic", side_effect=[100, 100, 130]),
+            self.assertRaises(config.CliError) as caught,
+        ):
+            auth.wait_for_sign_in(25, app="Google Chrome")
+        payload = caught.exception.payload
+        self.assertEqual((payload["error"], payload["last_error"]), ("login_timeout", "no_teams"))
+        self.assertNotIn("aadsts", payload)
+        self.assertIn("Google Chrome", payload["message"])
+
+        with (
+            patch.object(auth, "refresh_headless", side_effect=blips[1]),
+            patch.object(auth.time, "sleep"),
+            patch.object(auth.time, "monotonic", side_effect=[100, 100, 130]),
             self.assertRaises(config.CliError) as caught,
         ):
             auth.wait_for_sign_in(25)
-        self.assertEqual(caught.exception.payload["error"], "network")
+        self.assertEqual((caught.exception.payload["last_error"], caught.exception.payload["detail"]), ("refresh_failed", "token_http_500: busy"))
+
+    def test_wait_for_sign_in_passes_other_errors_through(self):
+        with (
+            patch.object(auth, "refresh_headless", side_effect=config.CliError({"error": "keychain"})) as refresh,
+            self.assertRaises(config.CliError) as caught,
+        ):
+            auth.wait_for_sign_in(25)
+        self.assertEqual((caught.exception.payload["error"], refresh.call_count), ("keychain", 1))
+
+    def test_wait_for_sign_in_with_no_time_does_not_poll(self):
+        with (
+            patch.object(auth, "refresh_headless", return_value={"status": "refreshed"}) as refresh,
+            self.assertRaises(config.CliError) as caught,
+        ):
+            auth.wait_for_sign_in(0)
+        refresh.assert_not_called()
+        self.assertEqual(caught.exception.payload["error"], "login_timeout")
 
     def test_login_dry_run_plans_a_forced_sign_in_and_touches_nothing(self):
         with (
@@ -288,18 +347,79 @@ class LoginTest(unittest.TestCase):
         cleared.assert_not_called()
 
     def test_login_waits_and_reports_the_new_window(self):
+        signed_in = int(time.time()) - 60
         with (
             patch.object(commands, "forced_sign_in_url", return_value=ENTRA),
             patch.object(commands.subprocess, "run"),
-            patch.object(commands, "wait_for_sign_in", return_value={"status": "refreshed", "method": "headless", "timeout_sec": 20}) as waited,
+            patch.object(commands, "wait_for_sign_in", return_value={"status": "refreshed", "method": "headless", "timeout_sec": 20, "account": "me@x.com"}) as waited,
             patch.object(commands, "resolve_cookie_source"),
-            patch.object(commands, "load_accounts", return_value=[account(auth_time=int(time.time()) - 60)]),
+            patch.object(commands, "load_accounts", return_value=[account(auth_time=signed_in)]),
         ):
             result = run(commands.cmd_login, cli.build_parser().parse_args(["login"]))
-        waited.assert_called_once_with(180)
+        waited.assert_called_once_with(180, app="ego lite")
         self.assertEqual((result["status"], result["account"], result["operation"]), ("signed_in", "me@x.com", "login"))
-        self.assertEqual((result["timeout_sec"], result["sign_in_window_days_left"]), (180, 7.0))
+        self.assertEqual((result["timeout_sec"], result["cookie_source"], result["sign_in_window_days_left"]), (180, "ego-lite", 7.0))
         self.assertEqual(violations(result), [])
+
+    def test_login_reports_the_account_that_signed_in_not_the_default_one(self):
+        just_now = int(time.time()) - 60
+        default, other = account(auth_time=just_now - 8 * DAY), account(auth_time=just_now)
+        other["upn"] = "other@x.com"
+        with (
+            patch.object(commands, "forced_sign_in_url", return_value=ENTRA),
+            patch.object(commands.subprocess, "run"),
+            patch.object(commands, "wait_for_sign_in", return_value={"status": "refreshed", "account": "Other@x.com"}),
+            patch.object(commands, "resolve_cookie_source"),
+            patch.object(commands, "load_accounts", return_value=[default, other]),
+        ):
+            result = run(commands.cmd_login, cli.build_parser().parse_args(["login"]))
+        self.assertEqual(result["status"], "signed_in")
+        self.assertEqual((result["account"], result["sign_in_window_days_left"]), ("other@x.com", 7.0))
+
+    def test_login_still_succeeds_when_the_browser_holds_nothing_readable_yet(self):
+        minted = {"status": "refreshed", "account": "me@x.com", "chat_expires_in_min": 79,
+                  "auth_time_utc": "2026-12-20T16:34:43Z", "sign_in_window_days_left": 7.0, "sign_in_window_expires_at": "2026-12-28T00:34:43+08:00"}
+        stranger = dict(account(), upn="someone-else@x.com")
+        for held, warning in (
+            ([stranger], None),  # the cookies name no account that just signed in
+            (config.CliError({"error": "no_teams"}), "no_teams"),  # a fresh machine: no Teams cookies yet
+        ):
+            options = {"side_effect": held} if isinstance(held, Exception) else {"return_value": held}
+            with (
+                self.subTest(held=held),
+                patch.object(commands, "forced_sign_in_url", return_value=ENTRA),
+                patch.object(commands.subprocess, "run"),
+                patch.object(commands, "wait_for_sign_in", return_value=dict(minted)),
+                patch.object(commands, "resolve_cookie_source"),
+                patch.object(commands, "load_accounts", **options),
+            ):
+                result = run(commands.cmd_login, cli.build_parser().parse_args(["login"]))
+            self.assertEqual((result["ok"], result["status"], result["account"]), (True, "signed_in", "me@x.com"))
+            self.assertEqual(result.get("warning"), warning)
+            # The window and the account come from the tokens the refresh itself just received.
+            self.assertEqual((result["expires_in_min"], result["sign_in_window_days_left"]), (None, 7.0))
+            self.assertEqual(violations(result), [])
+
+    def test_login_waits_on_the_cookie_store_of_the_browser_it_opens(self):
+        for argv, env, source in (
+            ([], {}, "ego-lite"),
+            (["--app", "Google Chrome"], {}, "chrome"),
+            (["--app", "Firefox"], {}, "auto"),
+            ([], {"TEAMS_COOKIE_SOURCE": "chrome"}, "chrome"),  # an explicit choice is left alone and stays visible
+            (["--source", "edge"], {}, "edge"),
+        ):
+            with (
+                self.subTest(argv=argv, env=env),
+                patch.dict(os.environ, env),
+                patch.object(commands, "forced_sign_in_url", return_value=ENTRA),
+                patch.object(commands.subprocess, "run"),
+                patch.object(commands, "wait_for_sign_in", return_value={"status": "refreshed", "account": "me@x.com"}),
+                patch.object(commands, "resolve_cookie_source"),
+                patch.object(commands, "load_accounts", return_value=[account()]),
+            ):
+                # Through cli.main, because that is where --source and the environment reach the state.
+                result = run(cli.main, ["login", *argv])
+            self.assertEqual((result["cookie_source"], config.STATE.cookie_source_mode), (source, source))
 
     def test_login_reports_a_timeout_without_losing_the_context(self):
         with (
@@ -337,6 +457,105 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(violations(result), [])
         self.assertIn("Sign-in window: 6.9d left", formatting.format_text_output(result))
         self.assertIn("Sign-in window: EXPIRED", formatting.format_text_output({**result, "sign_in_window_days_left": -0.5}))
+        unknown = {**result, "sign_in_window_days_left": None, "sign_in_window_expires_at": None, "auth_time_utc": None}
+        self.assertIn("Sign-in window: unknown", formatting.format_text_output(unknown))
+
+    def test_refresh_reports_the_account_it_renewed(self):
+        just_now = int(time.time()) - 60
+        default, other = account(auth_time=just_now - 8 * DAY), dict(account(auth_time=just_now), upn="other@x.com")
+        renewed = {"ok": True, "status": "refreshed", "account": "other@x.com", "chat_expires_in_min": 79}
+        for held, window in (([default, other], 7.0), ([], None)):
+            with (
+                self.subTest(held=held),
+                patch.object(commands, "refresh_headless", return_value=dict(renewed)),
+                patch.object(commands, "resolve_cookie_source"),
+                patch.object(commands, "load_accounts", return_value=held),
+            ):
+                result = run(commands.cmd_refresh, cli.build_parser().parse_args(["refresh", "--method", "headless"]))
+            self.assertEqual((result["ok"], result["status"], result["account"]), (True, "refreshed", "other@x.com"))
+            self.assertEqual(result.get("sign_in_window_days_left"), window)
+
+    def test_the_sign_in_page_needs_no_existing_cookie_store(self):
+        missing = config.CliError({"error": "no_teams"})
+        with patch.object(auth, "load_accounts_once", side_effect=missing):
+            url = urllib.parse.urlsplit(auth.forced_sign_in_url())
+            query = urllib.parse.parse_qs(url.query)
+            self.assertEqual(auth.oauth_target(), ("organizations", config.TEAMS_WEB_CLIENT_ID, config.PREFERRED_UPN, "apac-02", ""))
+            plan = run(commands.cmd_login, cli.build_parser().parse_args(["login", "--dry-run"]))
+        self.assertEqual((url.netloc, url.path), ("login.microsoftonline.com", "/organizations/oauth2/v2.0/authorize"))
+        self.assertEqual((query["prompt"], query["code_challenge_method"]), (["login"], ["S256"]))
+        self.assertEqual((plan["ok"], plan["dry_run"], plan["cookie_source"]), (True, True, "ego-lite"))
+
+    def test_a_cookie_store_macos_refuses_to_read_is_a_cli_error(self):
+        denied = PermissionError(1, "Operation not permitted", "/Users/x/Library/Application Support/Google/Chrome/Default/Cookies")
+        with (
+            patch.object(auth, "resolve_cookie_source", return_value=("chrome", os.path.abspath(__file__), "svc")),  # an existing file
+            patch.object(auth, "_copy_sqlite_db", side_effect=denied),
+            patch.object(auth, "keychain_secret") as keychain,
+            self.assertRaises(config.CliError) as caught,
+        ):
+            auth.read_cookie_rows("select 1")
+        payload = caught.exception.payload
+        self.assertEqual((payload["error"], payload["source"]), ("cookie_store_unreadable", "chrome"))
+        self.assertIn("Full Disk Access", payload["message"])
+        keychain.assert_not_called()
+
+    def test_the_entra_reason_survives_wherever_the_code_sits(self):
+        cases = {
+            "AADSTS70044: The session has expired due to sign-in frequency checks. Trace ID: 1": ("AADSTS70044", "The session has expired due to sign-in frequency checks"),
+            "AADSTS70044: multi line\nsentence. More.": ("AADSTS70044", "multi line sentence"),
+            "We couldn't sign you in. (AADSTS50076)": ("AADSTS50076", "We couldn't sign you in"),
+            "Policy check failed (AADSTS70044) mid-sentence. Then more.": ("AADSTS70044", "Policy check failed (AADSTS70044) mid-sentence"),
+            "AADSTS50076.": ("AADSTS50076", ""),
+            "No code here.": ("", ""),
+        }
+        for description, expected in cases.items():
+            with self.subTest(description=description):
+                self.assertEqual(auth._aad_reason(description), expected)
+
+    def test_text_errors_show_the_entra_reason(self):
+        refusal = auth.interactive_login_payload("interaction_required", "AADSTS50076: Due to a configuration\nchange made by your administrator. Trace ID: 9")
+        text = formatting.format_text_output(refusal)
+        self.assertIn("[error:interactive_login_required] ", text)
+        self.assertIn("[AADSTS50076: Due to a configuration change made by your administrator]", text)
+        self.assertIn("ms-teams login", text)
+        self.assertEqual(
+            formatting.format_text_output({"error": "recipient", "message": "Use one recipient selector."}),
+            "[error:recipient] Use one recipient selector.",
+        )
+
+    def test_auth_time_that_cannot_be_a_date_is_rescaled_or_ignored(self):
+        now = int(time.time())
+        self.assertEqual(auth._auth_time({"claims": {"auth_time": str(now * 1000)}}), now)  # written in milliseconds
+        for odd in (str(10**15), "17999999999999999999", "-1", "1.5", "yesterday", None, True, ""):
+            with self.subTest(odd=odd):
+                self.assertEqual(auth._auth_time({"claims": {"auth_time": odd}}), 0)
+        # Twenty seconds past the edge round to -0.0 unless the sign is dropped (-0.0 == 0.0, so look at the sign).
+        edge = now - 7 * DAY + 20
+        left = auth.sign_in_window({"auth_time": edge}, now=edge + 7 * DAY + 20)["sign_in_window_days_left"]
+        self.assertEqual((left, math.copysign(1, left)), (0.0, 1.0))
+        self.assertEqual(json.dumps({"left": left}), '{"left": 0.0}')
+
+    def test_storing_tokens_keeps_what_another_account_cached(self):
+        order, saved = [], {}
+
+        def load():
+            order.append("load")
+            return {"a@x.com": {"upn": "a@x.com"}}
+
+        def save(accounts_map):
+            order.append("save")
+            saved.update(accounts_map)
+
+        with (
+            patch.object(auth, "load_token_cache", side_effect=load),
+            patch.object(auth, "save_token_cache", side_effect=save),
+            patch.object(auth.fcntl, "flock", side_effect=lambda *_args: order.append("lock")) as flock,
+        ):
+            auth.store_cached_account("b@x.com", {"upn": "b@x.com"})
+        self.assertEqual(order, ["lock", "load", "save"])
+        self.assertEqual(flock.call_args.args[1], fcntl.LOCK_EX)
+        self.assertEqual(sorted(saved), ["a@x.com", "b@x.com"])
 
 
 if __name__ == "__main__":

@@ -164,7 +164,7 @@ ms-teams --output text download --chat "19:..." --message 1797233584242 --name "
 ```
 
 ### 7. Calendar, meeting tabs & invites
-Each calendar event carries `start` and `end` (local), `is_all_day`, `location`, `organizerName` and the join links. All-day events hold dates and their `end` is inclusive. `--start`/`--end` bound the window and `--end` is exclusive.
+Each calendar event carries `start` and `end` (local), `is_all_day`, `location`, `organizerName` and the join links. All-day events hold dates and their `end` is inclusive. `--start`/`--end` bound the window and both edges are inclusive: a meeting that starts at `--end` or ends at `--start` is listed too, so a bare date as `--end` means 00:00 of that day.
 ```sh
 ms-teams --output text calendar --today
 ms-teams --output text calendar --tomorrow
@@ -201,7 +201,7 @@ ms-teams --output text sink doctor [--rebuild-fts]
 ## Error Codes & Recovery
 
 - `expired` / `onedrive_auth`: Ticket or SharePoint cookie expired. Headless refresh runs automatically on chat/profile tickets; run `ms-teams refresh --method browser` to renew SharePoint `SPOIDCRL` cookies if needed.
-- `interactive_login_required`: Entra ID refused a silent refresh. `aadsts` and `error_description` carry its reason. `AADSTS70044` (`reason: sign_in_frequency`) means the conditional-access sign-in frequency window lapsed: Teams Web still looks signed in on its unexpired token, but no new token is issued. `whoami` shows the window as `sign_in_window_days_left`. Run `ms-teams login`: it opens a forced sign-in in `ego lite`, waits for it (default 180s, `--timeout`, `0` only opens the page) and verifies the refresh. The wait blocks the call: give the tool call more time than `--timeout`, or when nobody is at the Mac use `--timeout 0`, tell the user to sign in through remote desktop, and verify later with `ms-teams refresh`. Opening Teams Web is not a sign-in.
+- `interactive_login_required`: Entra ID refused a silent refresh. `aadsts` and `error_description` carry its reason. `AADSTS70044` (`reason: sign_in_frequency`) means the conditional-access sign-in frequency window lapsed: Teams Web still looks signed in on its unexpired token, but no new token is issued. `whoami` shows the window as `sign_in_window_days_left`. Run `ms-teams login`: it opens a forced sign-in in `ego lite` (`--app` picks another browser, and the wait then reads that browser's cookie store), waits for it (default 180s, `--timeout`, `0` only opens the page) and verifies the refresh. The wait blocks the call: give the tool call more time than `--timeout`, or when nobody is at the Mac use `--timeout 0`, tell the user to sign in through remote desktop, and verify later with `ms-teams refresh`. Opening Teams Web is not a sign-in.
 - `keychain_timeout` / `keychain`: macOS Keychain is waiting for or denied approval. Ask the user to click **Always Allow** (with Mac login password) on the Keychain prompt for `ego safe storage` (or `Microsoft Teams Safe Storage`).
 - `network`: Transient TLS/proxy hiccup. Idempotent `GET` calls already auto-retry 3×; if it persists, check network/proxy and retry.
 - `ambiguous` (exit 2): Multiple people/chats matched. Present the candidate `matches` + `account` to the user and retry with exact `--chat` or email.

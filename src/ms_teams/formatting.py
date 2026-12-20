@@ -683,7 +683,12 @@ def apply_mentions_html(body_html: str, mentions: list[dict]) -> str:
 # --- CLI output formatting ---
 
 def _format_text_error(payload: dict) -> str:
-    lines = [f"[error:{payload['error']}] {payload.get('message') or ''}".rstrip()]
+    head = f"[error:{payload['error']}] {payload.get('message') or ''}".rstrip()
+    if payload.get("aadsts"):
+        # Text mode keeps the Entra ID reason as well: its code and first sentence, cut to one line.
+        reason = " ".join(str(payload.get("error_description") or "").split())[:160]
+        head += f" [{payload['aadsts']}: {reason}]" if reason else f" [{payload['aadsts']}]"
+    lines = [head]
     for key in ("matches", "accounts", "signed_in", "files"):
         items = payload.get(key)
         if isinstance(items, list) and items:
@@ -745,6 +750,8 @@ def _format_brief(payload):
 def _meeting_time_label(meeting: dict) -> str:
     """Compact local range; all-day events show their dates."""
     start, end = meeting.get("start"), meeting.get("end")
+    if not start or not end:
+        return "no time"
     if meeting.get("is_all_day"):
         return f"all-day {start}" if start == end else f"all-day {start} -> {end}"
     first, last = parse_instant(start), parse_instant(end)
@@ -787,10 +794,13 @@ def format_text_output(payload) -> str:
         if payload.get("sso_expires_in_days") is not None:
             age_part = f" (last 2FA/SSO ~{payload['sso_age_days']}d ago)" if payload.get("sso_age_days") is not None else ""
             lines.append(f"SSO (ESTSAUTHPERSISTENT): ~{payload['sso_expires_in_days']}d cookie left{age_part}")
-        if payload.get("sign_in_window_days_left") is not None:
+        if "sign_in_window_days_left" in payload:
             left = payload["sign_in_window_days_left"]
-            state = "EXPIRED" if left <= 0 else f"{left}d left"
-            lines.append(f"Sign-in window: {state}, expires {payload.get('sign_in_window_expires_at')} (run 'ms-teams login' when expired)")
+            if left is None:
+                lines.append("Sign-in window: unknown (the current tokens carry no auth_time)")
+            else:
+                state = "EXPIRED" if left <= 0 else f"{left}d left"
+                lines.append(f"Sign-in window: {state}, expires {payload.get('sign_in_window_expires_at')} (run 'ms-teams login' when expired)")
         if payload.get("token_source") and payload.get("token_source") != payload.get("source"):
             lines.append(f"Active tokens: {payload['token_source']}")
         sp_sessions = payload.get("sharepoint_sessions") or []
