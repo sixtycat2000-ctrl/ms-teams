@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ms-teams"
-version = "1.11.1"
+version = "1.11.2"
 description = "macOS Microsoft 365 Teams CLI with headless silent refresh, embedded AI agent skill, and local SQLite FTS5 + DuckDB analytics sink."
 readme = "README.md"
 license = { file = "LICENSE" }

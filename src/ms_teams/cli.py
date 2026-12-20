@@ -326,9 +326,11 @@ def _register_teams_commands(sub, common) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--output", choices=("json", "pretty", "text"), default=argparse.SUPPRESS, help="Output format: json (default), pretty, or text")
-    common.add_argument("--source", choices=("auto", "teams-desktop", "ego-lite", "chrome", "edge"), default=argparse.SUPPRESS, help="Cookie store source (default: auto)")
+    # Every command takes these two. The automatic-refresh switches below only matter where tickets are used.
+    store = argparse.ArgumentParser(add_help=False)
+    store.add_argument("--output", choices=("json", "pretty", "text"), default=argparse.SUPPRESS, help="Output format: json (default), pretty, or text")
+    store.add_argument("--source", choices=("auto", "teams-desktop", "ego-lite", "chrome", "edge"), default=argparse.SUPPRESS, help="Cookie store source (default: auto)")
+    common = argparse.ArgumentParser(add_help=False, parents=[store])
     common.add_argument("--auto-refresh", dest="auto_refresh", action="store_true", default=argparse.SUPPRESS, help="Enable automatic headless refresh on expired tokens (default: enabled)")
     common.add_argument("--no-auto-refresh", dest="auto_refresh", action="store_false", default=argparse.SUPPRESS, help="Disable automatic silent refresh")
 
@@ -361,7 +363,8 @@ def build_parser() -> argparse.ArgumentParser:
     ref.add_argument("--dry-run", action="store_true", help="Preview refresh plan without refreshing")
     ref.set_defaults(func=commands.cmd_refresh)
 
-    login = sub.add_parser("login", parents=[common], help="Open a forced Entra ID sign-in in ego lite and wait until tokens refresh again")
+    # login refreshes on purpose to verify the sign-in, so it takes no automatic-refresh switches.
+    login = sub.add_parser("login", parents=[store], help="Open a forced Entra ID sign-in in ego lite and wait until tokens refresh again")
     login.add_argument("--app", default="ego lite", help="Browser app to open; its own cookie store is the one login waits on (default: ego lite)")
     login.add_argument("--url", default="", help="Page to open (default: a forced Entra ID sign-in for Teams Web)")
     login.add_argument("--timeout", type=nonnegative, default=180, help="Seconds to wait for the sign-in and verify it; 0 only opens the page (default: 180)")
@@ -422,6 +425,9 @@ def main(argv: list[str] | None = None) -> None:
     if not args.cmd:
         parser.print_help()
         raise SystemExit(0)
+    if args.cmd == "login" and hasattr(args, "auto_refresh"):
+        # Also given before the command name, where the root parser shares the switches with every command.
+        parser.error("--auto-refresh / --no-auto-refresh do not apply to 'login': it always refreshes once to verify the sign-in")
     STATE.output_mode = getattr(args, "output", "json")
     if hasattr(args, "source"):
         STATE.cookie_source_mode = args.source

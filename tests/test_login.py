@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import fcntl
 import hashlib
@@ -420,6 +421,41 @@ class LoginTest(unittest.TestCase):
                 # Through cli.main, because that is where --source and the environment reach the state.
                 result = run(cli.main, ["login", *argv])
             self.assertEqual((result["cookie_source"], config.STATE.cookie_source_mode), (source, source))
+
+    def test_login_takes_no_automatic_refresh_switches(self):
+        # Nothing in the login flow ever read them, so they are gone; before the command name counts too.
+        for argv in (
+            ["login", "--no-auto-refresh", "--dry-run"], ["login", "--auto-refresh"],
+            ["--auto-refresh", "login", "--dry-run"], ["--no-auto-refresh", "login"],
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                    cli.main(argv)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("--auto-refresh", err.getvalue())
+        # The parser itself no longer offers them on login, independent of that check in main.
+        parser = cli.build_parser()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            parser.parse_args(["login", "--no-auto-refresh", "--dry-run"])
+        self.assertEqual(caught.exception.code, 2)
+        with redirect_stdout(io.StringIO()) as usage, self.assertRaises(SystemExit):
+            parser.parse_args(["login", "--help"])
+        self.assertNotIn("auto-refresh", usage.getvalue())
+        self.assertIn("--source", usage.getvalue())
+        options = parser.parse_args(["login", "--source", "edge", "--output", "text", "--dry-run"])
+        self.assertEqual((options.source, options.output, options.dry_run), ("edge", "text", True))
+        # Splitting the shared options cost no other command its switches: every command still defines them,
+        # except the archive-only readers, which never had them, and login.
+        subcommands = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
+        without = {
+            name
+            for name, sub in subcommands.choices.items()
+            if not any("--no-auto-refresh" in action.option_strings for action in sub._actions)
+        }
+        self.assertEqual(without, {"login", "mentions", "messages", "pending", "search", "stats"})
+        self.assertIs(parser.parse_args(["inbox", "--no-auto-refresh"]).auto_refresh, False)
+        self.assertIs(parser.parse_args(["inbox", "--auto-refresh"]).auto_refresh, True)
 
     def test_login_reports_a_timeout_without_losing_the_context(self):
         with (

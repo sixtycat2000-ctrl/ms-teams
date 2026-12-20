@@ -63,7 +63,7 @@ Example: `ms-teams messages --in 项目群 --from Alice --since 7d --has file --
 
 - `--output json|pretty|text` — default `json` (compact, best for scripting); use `--output text` for token-efficient reading in agent context.
 - `--source auto|teams-desktop|ego-lite|chrome|edge` (env `TEAMS_COOKIE_SOURCE`, or `TEAMS_COOKIE_DB` + `TEAMS_KEYCHAIN_SERVICE`).
-- `--auto-refresh` / `--no-auto-refresh` (env `TEAMS_AUTO_REFRESH=1|0`, **enabled by default**) — automatically runs headless silent refresh on expired ticket / 401.
+- `--auto-refresh` / `--no-auto-refresh` (env `TEAMS_AUTO_REFRESH=1|0`, **enabled by default**) — automatically runs headless silent refresh on expired ticket / 401. Not accepted by `login`, which always refreshes once to verify the sign-in.
 - `--account <email-or-substring>` (env `TEAMS_DEFAULT_ACCOUNT`) — select tenant when multiple accounts are signed in.
 - Env `TEAMS_CHAT_REGION` — override auto-detected region (`apac`/`emea`/`amer`); `TEAMS_KEYCHAIN_TIMEOUT` — Keychain wait timeout in seconds (default 30).
 
