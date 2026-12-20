@@ -11,10 +11,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from time_standard import pin_tz, violations
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ms_teams import cli, commands, config, formatting, session
+
+# Guard the import order: time_standard imports ms_teams too, so a wrong sys.path would silently test the installed package.
+assert Path(session.__file__).resolve().parent == Path(__file__).resolve().parents[1] / "src" / "ms_teams", session.__file__
 
 SHANGHAI = timezone(timedelta(hours=8))
 

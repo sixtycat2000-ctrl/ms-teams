@@ -14,10 +14,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from time_standard import LOCAL, pin_tz, violations
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ms_teams import auth, cli, config, formatting, session, sink, timefmt
+
+# Guard the import order: time_standard imports ms_teams too, so a wrong sys.path would silently test the installed package.
+assert Path(timefmt.__file__).resolve().parent == Path(__file__).resolve().parents[1] / "src" / "ms_teams", timefmt.__file__
 
 UTC = timezone.utc
 STAMP = datetime(2026, 12, 21, 8, 30, tzinfo=UTC)  # 16:30 in Asia/Shanghai

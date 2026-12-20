@@ -256,7 +256,8 @@ ms-teams --output pretty sink schedule status
 ms-teams --output text sink migrate --dry-run
 ms-teams --output text sink doctor
 
-# When Entra ID 7-day 2FA expires
+# When the sign-in frequency window lapsed (whoami shows sign_in_window_days_left <= 0):
+# opens a forced Entra ID sign-in in ego lite and waits until tokens refresh again
 ms-teams login
 ```
 

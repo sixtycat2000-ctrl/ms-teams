@@ -40,6 +40,13 @@ from .config import (
     redact,
 )
 from .http import urlopen_with_retry
+from .timefmt import local_iso
+
+# Conditional-access sign-in frequency: this many days after an interactive sign-in, Entra ID stops
+# issuing tokens for the session (AADSTS70044) until the user signs in again.
+SIGN_IN_WINDOW_DAYS = 7
+SIGN_IN_FREQUENCY_AADSTS = "AADSTS70044"
+TEAMS_SCOPES = "https://ic3.teams.office.com/.default offline_access openid profile"
 
 
 def jwt_claims(token: str) -> dict:
@@ -384,8 +391,9 @@ console.log(JSON.stringify(outcome));
     if status == "interactive_login_required":
         raise CliError({
             "error": "interactive_login_required",
+            "reason": "browser_prompt",
             "url": outcome.get("url") or "",
-            "message": "Entra ID requires interactive 2FA sign-in. Run 'ms-teams login' and retry.",
+            "message": "Entra ID is asking for credentials. Run 'ms-teams login' and complete the sign-in.",
         })
     if status != "refreshed":
         raise CliError({
@@ -400,6 +408,59 @@ console.log(JSON.stringify(outcome));
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _aad_reason(description: str) -> tuple[str, str]:
+    """(AADSTS code, first sentence) of an Entra ID error_description."""
+    match = re.search(r"(AADSTS\d+)(?::\s*(.+?))?(?:\.(?:\s|$)|$)", description or "")
+    return (match.group(1), (match.group(2) or "").strip()) if match else ("", "")
+
+
+def interactive_login_payload(aad_error: str, description: str = "", **extra) -> dict:
+    """A refused silent refresh, with the Entra ID reason kept intact."""
+    aadsts, sentence = _aad_reason(description)
+    payload = {
+        "error": "interactive_login_required",
+        "aad_error": aad_error,
+        "message": "Entra ID requires an interactive sign-in. Run 'ms-teams login' and complete it in ego lite.",
+        **extra,
+    }
+    if aadsts:
+        payload["aadsts"] = aadsts
+        payload["error_description"] = sentence
+    if aadsts == SIGN_IN_FREQUENCY_AADSTS:
+        payload["reason"] = "sign_in_frequency"
+        payload["message"] = (
+            f"Sign-in frequency window expired. Conditional access stops issuing tokens {SIGN_IN_WINDOW_DAYS} days "
+            "after the last interactive sign-in, even while Teams Web still looks signed in. "
+            "Run 'ms-teams login' and complete the sign-in in ego lite."
+        )
+    return payload
+
+
+def authorize_url(tid: str, client_id: str, redirect_uri: str, *, prompt: str, upn: str = "", challenge: str = "") -> str:
+    """Entra ID authorize endpoint for the Teams Web client."""
+    params = {
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "response_mode": "fragment",
+        "scope": TEAMS_SCOPES,
+        "prompt": prompt,
+    }
+    if upn:
+        params["login_hint"] = upn
+    if challenge:
+        params["code_challenge"] = challenge
+        params["code_challenge_method"] = "S256"
+    return f"https://login.microsoftonline.com/{tid}/oauth2/v2.0/authorize?{urllib.parse.urlencode(params)}"
+
+
+def _pkce_pair() -> tuple[str, str]:
+    """(verifier, challenge) for one authorization-code request."""
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    return verifier, challenge
 
 
 def headless_oauth_exchange(
@@ -417,21 +478,8 @@ def headless_oauth_exchange(
     )
     last_err = None
     for redir in redirect_candidates:
-        verifier = secrets.token_urlsafe(64)
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
-        params = {
-            "client_id": client_id,
-            "response_type": "code",
-            "redirect_uri": redir,
-            "response_mode": "fragment",
-            "scope": "https://ic3.teams.office.com/.default offline_access openid profile",
-            "prompt": "none",
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }
-        if upn:
-            params["login_hint"] = upn
-        auth_url = f"https://login.microsoftonline.com/{tid}/oauth2/v2.0/authorize?{urllib.parse.urlencode(params)}"
+        verifier, challenge = _pkce_pair()
+        auth_url = authorize_url(tid, client_id, redir, prompt="none", upn=upn, challenge=challenge)
         req = urllib.request.Request(auth_url, headers={"Cookie": sso_cookie_hdr, "User-Agent": ua})
         code = ""
         try:
@@ -449,14 +497,7 @@ def headless_oauth_exchange(
             err_desc = (frag.get("error_description") or qs.get("error_description") or [""])[0]
             if err:
                 if err in ("interaction_required", "login_required", "consent_required"):
-                    raise CliError({
-                        "error": "interactive_login_required",
-                        "aad_error": err,
-                        "message": (
-                            "Entra ID requires interactive 2FA sign-in (Sign-In Frequency reached). "
-                            "Run 'ms-teams login' to complete 2FA once in ego lite, then retry."
-                        ),
-                    })
+                    raise CliError(interactive_login_payload(err, err_desc))
                 last_err = (err, err_desc[:140])
                 continue
             code = (frag.get("code") or qs.get("code") or [""])[0]
@@ -548,26 +589,16 @@ def refresh_headless(account_hint: str = "", timeout_sec: int = 20, dry_run: boo
     if "ESTSAUTHPERSISTENT" not in sso_jar and "ESTSAUTH" not in sso_jar:
         raise CliError({
             "error": "interactive_login_required",
+            "reason": "no_session",
             "message": "No Entra ID SSO cookie (ESTSAUTHPERSISTENT) found. Run 'ms-teams login' to sign in once.",
         })
     sso_cookie_hdr = "; ".join(f"{k}={v}" for k, v in sso_jar.items())
-    existing = load_accounts_once(include_cache=False)
-    target = None
-    if existing:
-        if account_hint:
-            q = account_hint.strip().casefold()
-            target = next((a for a in existing if q in a["upn"].casefold()), existing[0])
-        else:
-            target = existing[0]
-    tid = (target["ic3"]["claims"].get("tid") if target else None) or "organizations"
-    client_id = (target["ic3"]["claims"].get("appid") if target else None) or TEAMS_WEB_CLIENT_ID
-    upn_hint = (target["upn"] if target else "") or PREFERRED_UPN
-    region = (target["region"] if target else "") or "apac-02"
+    tid, client_id, upn_hint, region, known_me = oauth_target(account_hint)
 
     ic3_tok, mt_tok, csa_tok = headless_oauth_exchange(sso_cookie_hdr, tid, client_id, upn=upn_hint, timeout_sec=timeout_sec)
     ic3_claims = jwt_claims(ic3_tok)
     upn = ic3_claims.get("upn") or ic3_claims.get("preferred_username") or ic3_claims.get("unique_name") or upn_hint
-    me = str(ic3_claims.get("oid") or (target["me"] if target else "") or "").lower()
+    me = str(ic3_claims.get("oid") or known_me or "").lower()
     cached = load_token_cache()
     cached[upn.casefold()] = {
         "upn": upn,
@@ -587,6 +618,53 @@ def refresh_headless(account_hint: str = "", timeout_sec: int = 20, dry_run: boo
         "profile_expires_in_min": minutes_left(jwt_claims(mt_tok)) if mt_tok else None,
         "csa_expires_in_min": minutes_left(jwt_claims(csa_tok)) if csa_tok else None,
     }
+
+
+def oauth_target(account_hint: str = "") -> tuple[str, str, str, str, str]:
+    """(tenant, client id, upn hint, region, oid) for a token request, from a known account or the Teams Web defaults."""
+    existing = load_accounts_once(include_cache=False)
+    target = None
+    if existing:
+        if account_hint:
+            query = account_hint.strip().casefold()
+            target = next((a for a in existing if query in a["upn"].casefold()), existing[0])
+        else:
+            target = existing[0]
+    claims = target["ic3"]["claims"] if target else {}
+    return (
+        claims.get("tid") or "organizations",
+        claims.get("appid") or TEAMS_WEB_CLIENT_ID,
+        (target["upn"] if target else "") or PREFERRED_UPN,
+        (target["region"] if target else "") or "apac-02",
+        (target["me"] if target else "") or "",
+    )
+
+
+def forced_sign_in_url() -> str:
+    """Sign-in page that asks for credentials even while Teams Web still holds a valid token."""
+    tid, client_id, upn, _region, _me = oauth_target()
+    return authorize_url(tid, client_id, "https://teams.cloud.microsoft/", prompt="login", upn=upn, challenge=_pkce_pair()[1])
+
+
+def wait_for_sign_in(timeout_sec: int = 180, interval_sec: int = 10) -> dict:
+    """Poll the silent refresh until it accepts the sign-in just completed in the browser."""
+    deadline = time.monotonic() + timeout_sec
+    last: dict = {}
+    while True:
+        try:
+            return refresh_headless(timeout_sec=20)
+        except CliError as exc:
+            if exc.payload.get("error") != "interactive_login_required":
+                raise
+            last = {key: exc.payload[key] for key in ("aadsts", "reason", "aad_error") if key in exc.payload}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CliError({
+                **last,
+                "error": "login_timeout",
+                "message": f"Sign-in was not completed within {timeout_sec}s. Finish it in ego lite, then run 'ms-teams refresh'.",
+            })
+        time.sleep(min(interval_sec, remaining))
 
 
 def ensure_csa_token(account: dict) -> str:
@@ -635,6 +713,16 @@ def account_oid(row: dict) -> str:
     return found[-1].lower() if found else ""
 
 
+def _auth_time(*rows) -> int:
+    """Latest interactive sign-in claimed by any of these token rows; 0 when none says."""
+    latest = 0
+    for row in rows:
+        value = str((row or {}).get("claims", {}).get("auth_time") or "").strip()
+        if value.isdigit():
+            latest = max(latest, int(value))
+    return latest
+
+
 def assemble_account(upn: str, chosen: list[dict]) -> dict | None:
     ic3 = max(
         (row for row in chosen if row["name"] == "authtoken_asm"),
@@ -655,7 +743,21 @@ def assemble_account(upn: str, chosen: list[dict]) -> dict | None:
         match = re.search(r"/part/([^/]+)/", mt["path"])
         if match:
             region = match.group(1)
-    return {"upn": upn, "ic3": ic3, "mt": mt, "region": region, "me": me}
+    return {"upn": upn, "ic3": ic3, "mt": mt, "region": region, "me": me, "auth_time": _auth_time(*chosen)}
+
+
+def sign_in_window(account: dict, now: float | None = None) -> dict:
+    """When conditional access will next demand an interactive sign-in. days_left is negative once it has."""
+    auth_time = int(account.get("auth_time") or 0)
+    if not auth_time:
+        return {"auth_time_utc": None, "sign_in_window_days_left": None, "sign_in_window_expires_at": None}
+    expires = auth_time + SIGN_IN_WINDOW_DAYS * 86400
+    moment = time.time() if now is None else now
+    return {
+        "auth_time_utc": datetime.fromtimestamp(auth_time, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sign_in_window_days_left": round((expires - moment) / 86400, 1),
+        "sign_in_window_expires_at": local_iso(expires),
+    }
 
 
 def load_accounts_once(include_cache: bool = True) -> list[dict]:
@@ -697,6 +799,8 @@ def load_accounts_once(include_cache: bool = True) -> list[dict]:
                     mt_row = None
             existing = by_upn.get(key)
             if existing:
+                # auth_time describes the session, so the newest claim wins whatever token is in use.
+                existing["auth_time"] = max(existing.get("auth_time") or 0, _auth_time(ic3_row, mt_row))
                 if int(ic3_claims.get("exp") or 0) > int(existing["ic3"]["claims"].get("exp") or 0):
                     existing["ic3"] = ic3_row
                     existing["token_origin"] = "headless-cache"
@@ -707,7 +811,10 @@ def load_accounts_once(include_cache: bool = True) -> list[dict]:
                 upn = item.get("upn") or ic3_claims.get("upn") or ic3_claims.get("preferred_username") or key
                 me = (item.get("me") or str(ic3_claims.get("oid") or "")).lower()
                 region = item.get("region") or "apac-02"
-                acc = {"upn": upn, "ic3": ic3_row, "mt": mt_row, "region": region, "me": me, "token_origin": "headless-cache"}
+                acc = {
+                    "upn": upn, "ic3": ic3_row, "mt": mt_row, "region": region, "me": me,
+                    "auth_time": _auth_time(ic3_row, mt_row), "token_origin": "headless-cache",
+                }
                 accounts.append(acc)
                 by_upn[key] = acc
 
@@ -837,6 +944,7 @@ def account_public(account: dict, is_default: bool | None = None) -> dict:
         "chat_expires_in_min": minutes_left(account["ic3"]["claims"]),
         "profile_expires_in_min": minutes_left(profile) if profile else None,
         "default": bool(is_default) if is_default is not None else is_preferred_upn(account["upn"]),
+        **sign_in_window(account),
     }
 
 

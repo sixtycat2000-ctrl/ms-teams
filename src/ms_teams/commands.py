@@ -17,17 +17,19 @@ from .auth import (
     account_public,
     clear_token_cache,
     cookie_health_summary,
+    forced_sign_in_url,
     load_accounts,
     refresh_headless,
     refresh_via_ego_browser,
     resolve_cookie_source,
     select_accounts,
+    sign_in_window,
+    wait_for_sign_in,
 )
 from .config import (
     FEEDS,
     IMAGE_EXTENSIONS,
     OID_RE,
-    TEAMS_WEB_URL,
     CliError,
     chat_svc,
     conversation_route,
@@ -95,6 +97,7 @@ def cmd_whoami(_args) -> None:
         "sso_age_days": health["sso_age_days"],
         "sso_last_login_utc": health["sso_last_login_utc"],
         "sharepoint_sessions": health["sharepoint_sessions"],
+        **sign_in_window(default),
         "accounts": [account_public(account, is_default=(account is default)) for account in accounts],
     })
 
@@ -121,29 +124,39 @@ def cmd_refresh(args) -> None:
     default = accounts[0]
     result["account"] = default["upn"]
     result["expires_in_min"] = minutes_left(default["ic3"]["claims"])
+    result.update(sign_in_window(default))
     result["accounts"] = [account_public(account, is_default=(account is default)) for account in accounts]
     emit(result)
 
 
 def cmd_login(args) -> None:
-    url = (args.url or TEAMS_WEB_URL).strip()
+    # Opening Teams Web is not enough once the sign-in frequency window has lapsed: the page still loads on
+    # its unexpired token and never asks for credentials. The authorize endpoint with prompt=login always does.
     app = (args.app or "ego lite").strip()
+    url = (args.url or forced_sign_in_url()).strip()
+    timeout = int(getattr(args, "timeout", 180) or 0)
     result = {
-        "ok": True,
-        "dry_run": bool(args.dry_run),
-        "operation": "login",
-        "app": app,
-        "url": url,
-        "message": f"Opened {url} in {app}. Complete 2FA sign-in once, then close the tab — headless refresh will work automatically for the next 7-day cycle.",
+        "ok": True, "dry_run": bool(args.dry_run), "operation": "login",
+        "app": app, "url": url, "timeout_sec": timeout,
     }
     if args.dry_run:
         emit(result)
-    clear_token_cache()
     try:
         subprocess.run(["open", "-a", app, url], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     except subprocess.CalledProcessError as exc:
         raise CliError({"error": "login_open_failed", "message": (exc.stderr or str(exc)).strip()}) from exc
-    emit(result)
+    if not timeout:
+        emit({**result, "status": "opened", "message": "Finish the sign-in in the browser, then run 'ms-teams refresh'."})
+    try:
+        refreshed = wait_for_sign_in(timeout)
+    except CliError as exc:
+        raise CliError({**result, **exc.payload, "ok": False}, exc.code) from exc
+    resolve_cookie_source(force_rescan=True)
+    default = load_accounts(allow_refresh=False)[0]
+    emit({
+        **refreshed, **result, "status": "signed_in", "account": default["upn"],
+        "expires_in_min": minutes_left(default["ic3"]["claims"]), **sign_in_window(default),
+    })
 
 
 def cmd_chats(args) -> None:

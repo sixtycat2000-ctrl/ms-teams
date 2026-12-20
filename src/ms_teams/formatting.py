@@ -787,6 +787,10 @@ def format_text_output(payload) -> str:
         if payload.get("sso_expires_in_days") is not None:
             age_part = f" (last 2FA/SSO ~{payload['sso_age_days']}d ago)" if payload.get("sso_age_days") is not None else ""
             lines.append(f"SSO (ESTSAUTHPERSISTENT): ~{payload['sso_expires_in_days']}d cookie left{age_part}")
+        if payload.get("sign_in_window_days_left") is not None:
+            left = payload["sign_in_window_days_left"]
+            state = "EXPIRED" if left <= 0 else f"{left}d left"
+            lines.append(f"Sign-in window: {state}, expires {payload.get('sign_in_window_expires_at')} (run 'ms-teams login' when expired)")
         if payload.get("token_source") and payload.get("token_source") != payload.get("source"):
             lines.append(f"Active tokens: {payload['token_source']}")
         sp_sessions = payload.get("sharepoint_sessions") or []

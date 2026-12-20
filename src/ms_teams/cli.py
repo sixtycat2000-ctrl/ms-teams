@@ -361,9 +361,10 @@ def build_parser() -> argparse.ArgumentParser:
     ref.add_argument("--dry-run", action="store_true", help="Preview refresh plan without refreshing")
     ref.set_defaults(func=commands.cmd_refresh)
 
-    login = sub.add_parser("login", parents=[common], help="Open Teams Web in ego lite for one-tap 7-day 2FA sign-in")
+    login = sub.add_parser("login", parents=[common], help="Open a forced Entra ID sign-in in ego lite and wait until tokens refresh again")
     login.add_argument("--app", default="ego lite", help="Browser app to open (default: ego lite)")
-    login.add_argument("--url", default=TEAMS_WEB_URL, help=f"Teams Web URL (default: {TEAMS_WEB_URL})")
+    login.add_argument("--url", default="", help="Page to open (default: a forced Entra ID sign-in for Teams Web)")
+    login.add_argument("--timeout", type=nonnegative, default=180, help="Seconds to wait for the sign-in and verify it; 0 only opens the page (default: 180)")
     login.add_argument("--dry-run", action="store_true", help="Preview without opening the browser")
     login.set_defaults(func=commands.cmd_login)
 
