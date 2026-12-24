@@ -20,6 +20,17 @@ def session(version):
     return dict(cookie=f"cookie{version}", digest=f"digest{version}", site_url=SITE, base_url=f"https://{HOST}")
 
 
+class BrowserOutputTests(unittest.TestCase):
+    @patch.object(auth, "find_ego_browser", return_value="ego-browser")
+    @patch.object(auth.subprocess, "run")
+    def test_browser_result_on_either_stream(self, run, _find):
+        result = json.dumps({"status": "opened", "url": f"https://{HOST}"}) + '\n[7 "teams-cli-drive" closed]\n'
+        for stdout, stderr in [(result, ""), ("", result)]:
+            with self.subTest(stdout=bool(stdout)):
+                run.return_value = Mock(returncode=0, stdout=stdout, stderr=stderr)
+                self.assertEqual(auth.refresh_via_ego_browser(SITE)["status"], "opened")
+
+
 class DriveRefreshTests(unittest.TestCase):
     def setUp(self):
         STATE.reset_from_env()

@@ -407,7 +407,7 @@ try {{
     await page.waitForTimeout(1000);
   }}
 }} finally {{
-  await task.finish({{ keep: false }}).catch(() => {{}});
+  await task.finish({{ keep: [] }}).catch(() => {{}});
 }}
 console.log(JSON.stringify(outcome));
 """
@@ -421,7 +421,8 @@ console.log(JSON.stringify(outcome));
         detail = redact((proc.stderr or proc.stdout or "").strip()[-240:])
         raise CliError({"error": "refresh_failed", "message": detail or "ego-browser refresh failed."})
     outcome = {}
-    for line in reversed((proc.stdout or "").splitlines()):
+    # ego-browser 2.3.1 sends console.log to stderr. Prefer stdout on older versions.
+    for line in reversed(((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines()):
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
             try:
