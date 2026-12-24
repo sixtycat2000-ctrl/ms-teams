@@ -443,6 +443,64 @@ class TestMsTeamsUnit(unittest.TestCase):
             self.assertEqual(doc["messages_count"], doc["fts_count"])
             self.assertEqual(len(doc["backups"]), 1)
 
+    def _cookie_store(self, td: str, name: str, rows: list[tuple[str, str]]) -> str:
+        db_path = os.path.join(td, name)
+        con = sqlite3.connect(db_path)
+        con.execute("create table cookies (host_key text, name text, path text, encrypted_value blob)")
+        con.executemany("insert into cookies values (?, ?, '/', X'763130')", rows)
+        con.commit()
+        con.close()
+        return db_path
+
+    def test_sso_probe_checks_the_login_host(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = self._cookie_store(td, "hosts.db", [
+                ("login.microsoftonline.com.example.org", "ESTSAUTH"),
+                ("otherlogin.microsoftonline.com", "ESTSAUTHPERSISTENT"),
+            ])
+            self.assertEqual(auth._count_sign_in_cookies(db), (0, 0))
+            domain_db = self._cookie_store(td, "domain.db", [(".login.microsoftonline.com", "ESTSAUTH")])
+            self.assertEqual(auth._count_sign_in_cookies(domain_db), (0, 1))
+
+    def test_15_cookie_source_auto_falls_back_to_lone_store_with_sso_cookie(self):
+        self.addCleanup(config.STATE.reset_from_env)
+        # The Teams web app can drop its authtoken cookies while the Entra ID SSO cookie still refreshes tokens.
+        with tempfile.TemporaryDirectory() as td:
+            teams_db = self._cookie_store(td, "teams.db", [(".asyncgw.teams.microsoft.com", "authtoken_asm")])
+            sso_db = self._cookie_store(td, "sso.db", [("login.microsoftonline.com", "ESTSAUTHPERSISTENT"), ("x.example", "other")])
+            sso2_db = self._cookie_store(td, "sso2.db", [("login.microsoftonline.com", "ESTSAUTH")])
+            plain_db = self._cookie_store(td, "plain.db", [("y.example", "other")])
+            broken_db = os.path.join(td, "broken.db")
+            Path(broken_db).write_bytes(b"not a sqlite file")
+
+            def resolve(sources):
+                config.STATE.cookie_source_mode = "auto"
+                config.STATE.active_source = None
+                with mock.patch.object(auth, "COOKIE_SOURCES", sources):
+                    return auth.resolve_cookie_source(force_rescan=True)
+
+            with mock.patch.object(auth, "keychain_secret") as kc_mock, \
+                 mock.patch.dict(os.environ, {"TEAMS_COOKIE_DB": ""}, clear=False):
+                # A Teams app cookie wins wherever it sits in the list; unreadable or unrelated stores never do.
+                picked = resolve([("sso-src", sso_db, "S"), ("plain-src", plain_db, "P"), ("broken-src", broken_db, "B"), ("teams-src", teams_db, "T")])
+                self.assertEqual(picked, ("teams-src", teams_db, "T"))
+                # One readable store holding the SSO cookie is the signed-in one.
+                self.assertEqual(resolve([("broken-src", broken_db, "B"), ("plain-src", plain_db, "P"), ("sso-src", sso_db, "S")]), ("sso-src", sso_db, "S"))
+                # No Microsoft sign-in anywhere: nothing is guessed.
+                with self.assertRaises(config.CliError) as ctx:
+                    resolve([("plain-src", plain_db, "P"), ("broken-src", broken_db, "B")])
+                self.assertEqual((ctx.exception.payload["error"], ctx.exception.payload["sources_checked"]), ("no_teams", ["plain-src", "broken-src"]))
+                # Two such stores: the choice belongs to the caller, who is told which ones.
+                with self.assertRaises(config.CliError) as ctx:
+                    resolve([("sso-a", sso_db, "S"), ("sso-b", sso2_db, "S")])
+                self.assertEqual((ctx.exception.payload["error"], ctx.exception.payload["sso_cookie_stores"]), ("no_teams", ["sso-a", "sso-b"]))
+                # Naming one source keeps choosing the store whatever cookies it holds.
+                with mock.patch.object(auth, "COOKIE_SOURCES", [("plain-src", plain_db, "P")]):
+                    config.STATE.cookie_source_mode = "plain-src"
+                    config.STATE.active_source = None
+                    self.assertEqual(auth.resolve_cookie_source(force_rescan=True), ("plain-src", plain_db, "P"))
+                kc_mock.assert_not_called()
+
 
 @unittest.skipUnless(os.environ.get("MS_TEAMS_LIVE_TEST") == "1", "Set MS_TEAMS_LIVE_TEST=1 for live read-only smoke tests")
 class TestMsTeamsLiveSmoke(unittest.TestCase):

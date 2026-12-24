@@ -47,6 +47,8 @@ from .timefmt import local_iso
 # issuing tokens for the session (AADSTS70044) until the user signs in again. Entra states the length
 # nowhere in what the CLI receives, so this is the tenant's policy as observed; a refused refresh is
 # the authority whenever it disagrees with the countdown.
+# Chromium prefixes domain cookies with a dot and leaves host-only cookies unprefixed.
+SSO_HOST_FILTER = "host_key in ('login.microsoftonline.com', '.login.microsoftonline.com')"
 SIGN_IN_WINDOW_DAYS = 7
 SIGN_IN_FREQUENCY_AADSTS = "AADSTS70044"
 TEAMS_SCOPES = "https://ic3.teams.office.com/.default offline_access openid profile"
@@ -83,22 +85,30 @@ def _copy_sqlite_db(src_path: str, tmp_dir: str) -> str:
     return dst_path
 
 
-def _db_has_teams_cookies(db_path: str) -> bool:
+def _count_sign_in_cookies(db_path: str) -> tuple[int, int] | None:
+    """(Teams app cookies, Entra ID SSO cookies) in this store; None when it cannot be copied or opened.
+
+    Only names and hosts are counted, so a probe never needs the Keychain; values are decrypted for the chosen store only.
+    """
     if not os.path.isfile(db_path):
-        return False
+        return None
     try:
         with tempfile.TemporaryDirectory(prefix="teams-probe-") as tmp_dir:
             copied = _copy_sqlite_db(db_path, tmp_dir)
             con = sqlite3.connect(f"file:{copied}?mode=ro", uri=True)
             try:
-                row = con.execute(
+                teams_row = con.execute(
                     "select count(*) from cookies where name in ('authtoken_asm', 'authtoken')"
                 ).fetchone()
-                return bool(row and row[0] > 0)
+                sso_row = con.execute(
+                    f"select count(*) from cookies where {SSO_HOST_FILTER} "
+                    "and name in ('ESTSAUTHPERSISTENT', 'ESTSAUTH')"
+                ).fetchone()
+                return (teams_row[0] if teams_row else 0, sso_row[0] if sso_row else 0)
             finally:
                 con.close()
     except (OSError, sqlite3.Error):
-        return False
+        return None
 
 
 def _candidate_cookie_sources() -> list[tuple[str, str, str]]:
@@ -124,24 +134,43 @@ def resolve_cookie_source(force_rescan: bool = False) -> tuple[str, str, str]:
         return STATE.active_source
     candidates = _candidate_cookie_sources()
     existing = []
+    sso_stores = []
     for name, db_path, service in candidates:
-        if os.path.isfile(db_path):
-            existing.append((name, db_path, service))
-            if _db_has_teams_cookies(db_path):
-                STATE.active_source = (name, db_path, service)
-                return STATE.active_source
+        if not os.path.isfile(db_path):
+            continue
+        existing.append((name, db_path, service))
+        counts = _count_sign_in_cookies(db_path)
+        if counts is None:
+            continue
+        teams_cookies, sso_cookies = counts
+        if teams_cookies > 0:
+            STATE.active_source = (name, db_path, service)
+            return STATE.active_source
+        if sso_cookies > 0:
+            sso_stores.append((name, db_path, service))
     if len(candidates) == 1 and existing:
         STATE.active_source = existing[0]
         return STATE.active_source
+    # Silent refresh can use SSO alone. Ask the caller to disambiguate multiple candidates.
+    if len(sso_stores) == 1:
+        STATE.active_source = sso_stores[0]
+        return STATE.active_source
     checked = [name for name, _, _ in candidates]
-    raise CliError({
+    payload = {
         "error": "no_teams",
         "sources_checked": checked,
         "message": (
             f"No signed-in Teams cookie store was found (checked: {', '.join(checked)}). "
             "Sign in via Teams Desktop or ego lite/Chrome/Edge, or pass --source / TEAMS_COOKIE_DB."
         ),
-    })
+    }
+    if len(sso_stores) > 1:
+        payload["sso_cookie_stores"] = [name for name, _, _ in sso_stores]
+        payload["message"] = (
+            "Several browser cookie stores hold a Microsoft sign-in but none the Teams sign-in cookies "
+            f"({', '.join(payload['sso_cookie_stores'])}); choose one with --source."
+        )
+    raise CliError(payload)
 
 
 def keychain_secret(service: str | None = None) -> bytes:
@@ -630,7 +659,7 @@ def refresh_headless(account_hint: str = "", timeout_sec: int = 20, dry_run: boo
     sso_jar = {}
     for (_host, name, _blob), val in read_cookie_rows(
         "select host_key, name, encrypted_value from cookies "
-        "where host_key like '%login.microsoftonline.com%'"
+        f"where {SSO_HOST_FILTER}"
     ):
         if val:
             sso_jar[name] = val
