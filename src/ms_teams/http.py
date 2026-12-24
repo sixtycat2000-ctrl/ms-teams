@@ -182,6 +182,27 @@ def spo_raw_request(
     )
 
 
+def spo_session_request(spo: dict, url: str, *, what: str, method: str = "GET", data=None,
+                        headers=None, timeout: float = 25, include_cookie: bool = True) -> tuple[int, bytes]:
+    """Replay only the explicitly rejected operation, never the whole upload."""
+    headers = dict(headers or {})
+    for attempt in range(2):
+        if "X-RequestDigest" in headers:
+            headers["X-RequestDigest"] = spo["digest"]
+        status, raw = spo_raw_request(url, cookie_hdr=spo["cookie"] if include_cookie else "",
+                                      method=method, data=data, headers=headers, timeout=timeout)
+        if status not in (401, 403):
+            return status, raw
+        renew = spo.get("renew")
+        if attempt or not include_cookie or not renew or not renew():
+            raise CliError({
+                "error": "onedrive_forbidden" if status == 403 else "onedrive_auth",
+                "what": what, "status": status,
+                "message": "OneDrive denied access. Check permissions." if status == 403 else
+                           "OneDrive rejected the session. Run 'ms-teams refresh --method browser'.",
+            })
+
+
 def spo_json(
     spo: dict,
     rel_or_url: str,
@@ -199,15 +220,8 @@ def spo_json(
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         headers.setdefault("Content-Type", "application/json")
-    cookie_hdr = spo["cookie"] if include_cookie else ""
-    status, raw = spo_raw_request(url, cookie_hdr=cookie_hdr, method=method, data=body, headers=headers, timeout=timeout)
-    if status in (401, 403):
-        raise CliError({
-            "error": "onedrive_auth",
-            "what": what,
-            "status": status,
-            "message": "OneDrive session was rejected. Run 'ms-teams refresh --method browser' or open Teams Shared tab once and retry.",
-        })
+    status, raw = spo_session_request(spo, url, what=what, method=method, data=body, headers=headers,
+                                      timeout=timeout, include_cookie=include_cookie)
     if status < 200 or status >= 300:
         snippet = redact(raw[:180].decode("utf-8", "replace"))
         raise CliError({"error": "upload", "what": what, "status": status, "message": snippet})

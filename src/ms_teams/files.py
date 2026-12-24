@@ -5,14 +5,15 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 import urllib.parse
 import uuid
 
 from .auth import read_cookie_rows, try_auto_refresh
-from .config import AMS_CLIENT_VERSION, AMS_ROOT, OID_RE, CliError, chat_svc, redact
+from .config import AMS_CLIENT_VERSION, AMS_ROOT, OID_RE, STATE, CliError, chat_svc, redact
 from .formatting import extension_of
-from .http import BROWSER_USER_AGENT, ams_request, download_bytes_request, spo_json, spo_raw_request
+from .http import BROWSER_USER_AGENT, ams_request, download_bytes_request, spo_json, spo_raw_request, spo_session_request
 
 
 def thread_permissions(session, thread_id: str) -> dict[str, list[str]]:
@@ -64,7 +65,7 @@ def _sp_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _load_onedrive_session_once(account: dict) -> dict | None:
+def _drive_jars() -> dict[str, dict[str, str]]:
     jars: dict[str, dict[str, str]] = {}
     for (host, name, _blob), val in read_cookie_rows(
         "select host_key, name, encrypted_value from cookies "
@@ -72,6 +73,11 @@ def _load_onedrive_session_once(account: dict) -> dict | None:
     ):
         if val:
             jars.setdefault((host or "").lstrip("."), {})[name] = val
+    return {host: jar for host, jar in jars.items() if re.fullmatch(r"[a-zA-Z0-9-]+-my\.sharepoint\.com", host)}
+
+
+def _load_onedrive_session_once(account: dict) -> dict | None:
+    jars = _drive_jars()
     me = (account.get("me") or "").lower()
     upn = (account.get("upn") or "").casefold()
     for host, jar in jars.items():
@@ -93,6 +99,8 @@ def _load_onedrive_session_once(account: dict) -> dict | None:
             continue
         web_url = (drive.get("webUrl") or "").rstrip("/")
         site_url = (web_url[: -len("/Documents")] if web_url.endswith("/Documents") else web_url) or base_url
+        if not (site_url == base_url or site_url.startswith(base_url + "/")):
+            continue
         ctx_status, ctx_raw = spo_raw_request(
             f"{site_url}/_api/contextinfo",
             cookie_hdr=cookie_hdr,
@@ -118,26 +126,58 @@ def _load_onedrive_session_once(account: dict) -> dict | None:
     return None
 
 
-def load_onedrive_session(account: dict) -> dict:
-    session = _load_onedrive_session_once(account)
-    if session is None and try_auto_refresh(need_browser=True):
+def verified_drive(account: dict) -> dict:
+    # Chromium can persist the new cookie a little after navigation.
+    for delay in (0, 1, 2, 3):
+        if delay:
+            time.sleep(delay)
         session = _load_onedrive_session_once(account)
-    if session is not None:
-        return session
+        if session:
+            return session
     raise CliError({
         "error": "onedrive_auth",
-        "message": "No active OneDrive session (SPOIDCRL) for this account. Run 'ms-teams refresh --method browser' or open Teams Shared tab once and retry.",
+        "message": "Could not verify OneDrive owner and form digest. Open OneDrive for this Teams account and retry.",
     })
+
+
+def load_onedrive_session(account: dict) -> dict:
+    session = _load_onedrive_session_once(account)
+    if session is None:
+        hosts = list(_drive_jars()) if STATE.auto_refresh else []
+        drive_url = f"https://{hosts[0]}/" if len(hosts) == 1 else ""
+        if not try_auto_refresh(need_browser=True, drive_url=drive_url):
+            raise CliError({"error": "onedrive_auth", "message": "No verified OneDrive session. Open OneDrive and retry."})
+        session = verified_drive(account)
+
+    def renew() -> bool:
+        if not STATE.auto_refresh:
+            return False
+        # A stale form digest can be replaced without opening a browser.
+        fresh = _load_onedrive_session_once(account)
+        if not fresh:
+            if not try_auto_refresh(need_browser=True, drive_url=session["site_url"], during_upload=True):
+                return False
+            fresh = verified_drive(account)
+        if fresh["site_url"] != session["site_url"] or fresh["base_url"] != session["base_url"]:
+            raise CliError({"error": "onedrive_auth", "message": "OneDrive site changed during upload. Retry."})
+        session.update(fresh)
+        return True
+
+    session["renew"] = renew
+    return session
 
 
 def _ensure_chat_files_folder(spo: dict, folder_rel: str) -> None:
     qs = urllib.parse.urlencode({"@p": _sp_quote(folder_rel)})
-    status, raw = spo_raw_request(
+    status, raw = spo_session_request(
+        spo,
         f"{spo['site_url']}/_api/web/GetFolderByServerRelativePath(decodedurl=@p)?{qs}",
-        cookie_hdr=spo["cookie"],
+        what="folder_probe",
         headers={"Accept": "application/json;odata=nometadata"},
         timeout=25,
     )
+    if status not in (200, 404):
+        raise CliError({"error": "upload", "what": "folder_probe", "status": status})
     exists = False
     if status == 200:
         try:
@@ -160,13 +200,16 @@ def _available_chat_filename(spo: dict, filename: str) -> str:
     candidate = filename
     for attempt in range(1, 50):
         encoded = urllib.parse.quote(f"Microsoft Teams Chat Files/{candidate}", safe="/")
-        status, _ = spo_raw_request(
+        status, _ = spo_session_request(
+            spo,
             f"{spo['site_url']}/_api/v2.0/drive/root:/{encoded}?$select=id",
-            cookie_hdr=spo["cookie"],
+            what="filename_probe",
             timeout=25,
         )
-        if status != 200:
+        if status == 404:
             return candidate
+        if status != 200:
+            raise CliError({"error": "upload", "what": "filename_probe", "status": status})
         candidate = f"{stem} ({attempt}){dot_ext}"
     return f"{stem}_{int(time.time())}{dot_ext}"
 
@@ -188,8 +231,8 @@ def _create_sp_share_link(spo: dict, file_rel: str) -> tuple[str, str]:
                 extra_headers=headers,
                 what=f"share_link_{link_kind}",
             )
-        except CliError:
-            if link_kind == 2:
+        except CliError as exc:
+            if link_kind == 2 or exc.payload.get("error") != "upload" or exc.payload.get("status") != 400:
                 raise
             continue
         info = (
@@ -295,8 +338,9 @@ def upload_chat_file(spo: dict, path: str, external_emails: list[str] | None = N
                 },
                 what="invite_external",
             )
-        except CliError:
-            pass
+        except CliError as exc:
+            if exc.payload.get("error") != "upload":
+                raise
     chiclet = {
         "itemid": unique_id,
         "fileName": final_name,

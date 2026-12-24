@@ -351,8 +351,12 @@ def find_ego_browser() -> str:
     return fallback if os.path.isfile(fallback) and os.access(fallback, os.X_OK) else ""
 
 
+ONEDRIVE_LAUNCH_URL = "https://www.office.com/launch/onedrive?auth=2"
+
+
 def refresh_via_ego_browser(url: str | None = None, timeout_sec: int = 35, dry_run: bool = False) -> dict:
     target_url = (url or TEAMS_WEB_URL).strip()
+    drive = target_url == ONEDRIVE_LAUNCH_URL or (urllib.parse.urlsplit(target_url).hostname or "").endswith("-my.sharepoint.com")
     ego_bin = find_ego_browser()
     plan = {
         "ok": True,
@@ -373,7 +377,8 @@ def refresh_via_ego_browser(url: str | None = None, timeout_sec: int = 35, dry_r
     script = f"""
 const targetUrl = {json.dumps(target_url)};
 const maxWaitMs = {wait_ms};
-const task = await taskSpace("teams-cli-refresh");
+const drive = {json.dumps(drive)};
+const task = await taskSpace(drive ? "teams-cli-drive" : "teams-cli-refresh");
 let outcome = {{ status: "timeout", url: "" }};
 try {{
   const page = task.page("p1");
@@ -381,7 +386,8 @@ try {{
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {{
     const curUrl = await page.url();
-    if (curUrl.includes("login.microsoftonline.com") || curUrl.includes("login.live.com")) {{
+    const host = new URL(curUrl).hostname;
+    if (host === "login.microsoftonline.com" || host === "login.live.com") {{
       const needsInput = await page.evaluate(() => {{
         const pw = document.querySelector('input[type="password"], input[name="otc"], input[name="loginfmt"]');
         return Boolean(pw && pw.offsetParent !== null);
@@ -390,11 +396,11 @@ try {{
         outcome = {{ status: "interactive_login_required", url: curUrl }};
         break;
       }}
-    }} else if (curUrl.includes("teams.cloud.microsoft") || curUrl.includes("teams.microsoft.com")) {{
+    }} else if (drive ? host.endsWith("-my.sharepoint.com") : ["teams.cloud.microsoft", "teams.microsoft.com"].includes(host)) {{
       const ready = await page.evaluate(() => document.readyState === "complete").catch(() => false);
       if (ready) {{
         await page.waitForTimeout(4000);
-        outcome = {{ status: "refreshed", url: curUrl }};
+        outcome = {{ status: drive ? "opened" : "refreshed", url: new URL(curUrl).origin }};
         break;
       }}
     }}
@@ -431,12 +437,12 @@ console.log(JSON.stringify(outcome));
             "url": outcome.get("url") or "",
             "message": "Entra ID is asking for credentials. Run 'ms-teams login' and complete the sign-in.",
         })
-    if status != "refreshed":
+    if status != ("opened" if drive else "refreshed"):
         raise CliError({
             "error": "refresh_timeout",
             "status": status,
             "url": outcome.get("url") or "",
-            "message": "Teams Web did not finish loading within timeout.",
+            "message": "OneDrive did not finish loading within timeout." if drive else "Teams Web did not finish loading within timeout.",
         })
     return {**plan, "status": status, "final_url": outcome.get("url") or target_url}
 
@@ -947,20 +953,23 @@ def cookie_health_summary() -> dict:
     return summary
 
 
-def try_auto_refresh(need_browser: bool = False) -> bool:
+def try_auto_refresh(need_browser: bool = False, *, drive_url: str = "", during_upload: bool = False) -> bool:
     if not STATE.auto_refresh:
         return False
-    gen_before = STATE.refresh_generation
-    with STATE.refresh_lock:
-        if STATE.refresh_generation > gen_before:
-            return True
-        if STATE.refreshed_this_run:
-            return False
-        STATE.refreshed_this_run = True
+    gate = STATE.drive_refresh if need_browser else STATE.chat_refresh
+    if need_browser and during_upload:
+        # A long upload can outlive the session obtained before its first request.
+        gate = STATE.upload_refresh
+    completed_before = gate.completed
+    with gate.lock:
+        if gate.attempted:
+            # A waiting drive caller still needs to verify its own account.
+            return (need_browser or not completed_before) and gate.completed
+        gate.attempted = True
         if not need_browser:
             try:
                 refresh_headless()
-                STATE.refresh_generation += 1
+                gate.completed = True
                 return True
             except CliError as exc:
                 if exc.payload.get("error") == "interactive_login_required":
@@ -970,9 +979,12 @@ def try_auto_refresh(need_browser: bool = False) -> bool:
         except CliError:
             return False
         if src_name == "ego-lite" and find_ego_browser():
-            refresh_via_ego_browser()
-            resolve_cookie_source(force_rescan=True)
-            STATE.refresh_generation += 1
+            if need_browser:
+                refresh_via_ego_browser(url=drive_url or ONEDRIVE_LAUNCH_URL)
+            else:
+                refresh_via_ego_browser()
+                resolve_cookie_source(force_rescan=True)
+            gate.completed = True
             return True
         return False
 

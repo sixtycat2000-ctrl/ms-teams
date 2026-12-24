@@ -76,6 +76,13 @@ OID_RE = re.compile(
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
+class RefreshGate:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.attempted = False
+        self.completed = False
+
+
 class RuntimeState:
     """Explicit per-invocation runtime state (replaces scattered module globals)."""
 
@@ -85,9 +92,6 @@ class RuntimeState:
         self.auto_refresh: bool = True
         self.active_source: tuple[str, str, str] | None = None
         self.keychain_cache: dict[str, bytes] = {}
-        self.refreshed_this_run: bool = False
-        self.refresh_generation: int = 0
-        self.refresh_lock = threading.Lock()
         self.reset_from_env()
 
     def reset_from_env(self) -> None:
@@ -100,8 +104,9 @@ class RuntimeState:
             not in ("0", "false", "no", "off")
         )
         self.active_source = None
-        self.refreshed_this_run = False
-        self.refresh_generation = 0
+        self.chat_refresh = RefreshGate()
+        self.drive_refresh = RefreshGate()
+        self.upload_refresh = RefreshGate()
 
     def clear_secrets(self) -> None:
         self.keychain_cache.clear()

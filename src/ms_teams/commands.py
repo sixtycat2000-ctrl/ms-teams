@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import ledger
 from .auth import (
+    ONEDRIVE_LAUNCH_URL,
     account_name,
     account_public,
     clear_token_cache,
@@ -55,6 +56,7 @@ from .files import (
     safe_output_path,
     thread_permissions,
     upload_chat_file,
+    verified_drive,
 )
 from .formatting import apply_mentions_html, emit, extension_of, image_html, render_message_body
 from .http import parse_json, request_json
@@ -120,12 +122,21 @@ def cmd_refresh(args) -> None:
                 raise
             result = refresh_via_ego_browser(url=args.url, timeout_sec=args.timeout, dry_run=args.dry_run)
     if args.dry_run:
+        if method == "browser":
+            result["verify_onedrive"] = True
         emit(result)
     resolve_cookie_source(force_rescan=True)
     accounts = load_accounts(allow_refresh=False)
     # Report the account the refresh renewed when it named one; the default one otherwise.
     renewed = str(result.get("account") or "").casefold()
     default = next((a for a in accounts if renewed and a["upn"].casefold() == renewed), accounts[0] if accounts else None)
+    if method == "browser":
+        if not default:
+            raise CliError({"error": "onedrive_auth", "message": "No Teams account to verify OneDrive."})
+        if result.get("status") != "opened":
+            refresh_via_ego_browser(url=ONEDRIVE_LAUNCH_URL, timeout_sec=args.timeout)
+        verified_drive(default)
+        result.update(status="refreshed", onedrive_verified=True)
     if default:
         result["account"] = default["upn"]
         result["expires_in_min"] = minutes_left(default["ic3"]["claims"])

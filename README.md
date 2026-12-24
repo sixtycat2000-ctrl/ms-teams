@@ -473,6 +473,16 @@ arguments and agent reasoning. The optional tokenizer is the same as above.
 MS_TEAMS_LIVE_TEST=1 ~/.local/share/ms-teams/venv/bin/python -m unittest discover -s tests -v
 ```
 
+To exercise automatic OneDrive recovery, run the following opt-in test after installing the CLI.
+It forces the first local session lookup to miss without deleting cookies. It then opens OneDrive
+via ego lite, verifies the drive owner and form digest, uploads a disposable text file, sends it
+to your Teams self chat and checks the attachment in the live conversation. The file and message
+remain in your account. The test does not force a real server-side expiry.
+
+```bash
+~/.local/share/ms-teams/venv/bin/python tests/live_upload_self.py --send-to-self
+```
+
 ## Safety Model & Scope
 
 - Reads the local Teams cookie store at runtime; never prints or saves plaintext cookies, Keychain secrets, or bearer tokens (short-lived headless tokens are stored AES-256-GCM encrypted at `0600`).

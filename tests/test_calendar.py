@@ -59,6 +59,7 @@ class CalendarTest(unittest.TestCase):
         fake_session.account = {"upn": "me"}
         out = io.StringIO()
         with (
+            patch.object(commands, "load_accounts", return_value=[fake_session.account]),
             patch.object(commands, "current_session", return_value=fake_session),
             patch.object(commands, "fetch_calendar_meetings", fetch),
             redirect_stdout(out),

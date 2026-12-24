@@ -15,4 +15,4 @@ Clean modular package structure:
   cli         - Self-explanatory argparse wiring & entry point
 """
 
-__version__ = "1.11.2"
+__version__ = "1.11.3"
